@@ -5,8 +5,10 @@
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -29,6 +31,42 @@ static int _priority = 0;
 static const char* _origin = NULL;
 static bool _connected = false;
 unsigned char recvBuff[1024];
+
+// Reusable frame serializer state (accessed only on the capture thread).
+static flatbuffers_builder_t _frame_builder;
+static bool _frame_builder_initialized = false;
+static uint8_t* _tx_buf = NULL;
+static size_t _tx_cap = 0;
+
+static void _reset_frame_builder(void)
+{
+    if (!_frame_builder_initialized) {
+        flatcc_builder_init(&_frame_builder);
+        _frame_builder_initialized = true;
+    } else {
+        flatcc_builder_reset(&_frame_builder);
+    }
+}
+
+static int _send_frame_builder(void)
+{
+    size_t size = flatcc_builder_get_buffer_size(&_frame_builder);
+    if (size == 0) {
+        return -1;
+    }
+    if (_tx_cap < size) {
+        uint8_t* new_buf = realloc(_tx_buf, size);
+        if (!new_buf) {
+            return -1;
+        }
+        _tx_buf = new_buf;
+        _tx_cap = size;
+    }
+    if (!flatcc_builder_copy_buffer(&_frame_builder, _tx_buf, size)) {
+        return -1;
+    }
+    return _send_message(_tx_buf, size);
+}
 
 int hyperion_client(const char* origin, const char* hostname, int port, bool unix_socket, int priority)
 {
@@ -72,35 +110,33 @@ int hyperion_destroy()
 
 int hyperion_set_image(const unsigned char* image, int width, int height)
 {
-    flatbuffers_builder_t B;
-    flatcc_builder_init(&B);
-    flatbuffers_uint8_vec_ref_t imgData = flatcc_builder_create_type_vector(&B, image, width * height * 3);
-    hyperionnet_RawImage_ref_t rawImg = hyperionnet_RawImage_create(&B, imgData, width, height);
-    hyperionnet_Image_ref_t imageReq = hyperionnet_Image_create(&B, hyperionnet_ImageType_as_RawImage(rawImg), -1);
-    hyperionnet_Request_create_as_root(&B, hyperionnet_Command_as_Image(imageReq));
-    size_t size;
-    void* buf = flatcc_builder_finalize_buffer(&B, &size);
-    int ret = _send_message(buf, size);
-    free(buf);
-    flatcc_builder_clear(&B);
-    return ret;
+    if (!sockfd || !_connected)
+        return 0;
+    if (!_registered)
+        return hyperion_set_register(_origin, _priority);
+
+    _reset_frame_builder();
+    flatbuffers_uint8_vec_ref_t imgData = flatcc_builder_create_type_vector(&_frame_builder, image, (size_t)width * (size_t)height * 3);
+    hyperionnet_RawImage_ref_t rawImg = hyperionnet_RawImage_create(&_frame_builder, imgData, width, height);
+    hyperionnet_Image_ref_t imageReq = hyperionnet_Image_create(&_frame_builder, hyperionnet_ImageType_as_RawImage(rawImg), -1);
+    hyperionnet_Request_create_as_root(&_frame_builder, hyperionnet_Command_as_Image(imageReq));
+    return _send_frame_builder();
 }
 
 int hyperion_set_nv12_image(const uint8_t* y, const uint8_t* uv, int width, int height, int stride_y, int stride_uv)
 {
-    flatbuffers_builder_t B;
-    flatcc_builder_init(&B);
-    flatbuffers_uint8_vec_ref_t yData = flatcc_builder_create_type_vector(&B, y, stride_y * height);
-    flatbuffers_uint8_vec_ref_t uvData = flatcc_builder_create_type_vector(&B, uv, stride_uv * height / 2);
-    hyperionnet_RawImage_ref_t nv12Img = hyperionnet_NV12Image_create(&B, yData, uvData, width, height, stride_y, stride_uv);
-    hyperionnet_Image_ref_t imageReq = hyperionnet_Image_create(&B, hyperionnet_ImageType_as_NV12Image(nv12Img), -1);
-    hyperionnet_Request_create_as_root(&B, hyperionnet_Command_as_Image(imageReq));
-    size_t size;
-    void* buf = flatcc_builder_finalize_buffer(&B, &size);
-    int ret = _send_message(buf, size);
-    free(buf);
-    flatcc_builder_clear(&B);
-    return ret;
+    if (!sockfd || !_connected)
+        return 0;
+    if (!_registered)
+        return hyperion_set_register(_origin, _priority);
+
+    _reset_frame_builder();
+    flatbuffers_uint8_vec_ref_t yData = flatcc_builder_create_type_vector(&_frame_builder, y, (size_t)stride_y * (size_t)height);
+    flatbuffers_uint8_vec_ref_t uvData = flatcc_builder_create_type_vector(&_frame_builder, uv, (size_t)stride_uv * (size_t)height / 2);
+    hyperionnet_RawImage_ref_t nv12Img = hyperionnet_NV12Image_create(&_frame_builder, yData, uvData, width, height, stride_y, stride_uv);
+    hyperionnet_Image_ref_t imageReq = hyperionnet_Image_create(&_frame_builder, hyperionnet_ImageType_as_NV12Image(nv12Img), -1);
+    hyperionnet_Request_create_as_root(&_frame_builder, hyperionnet_Command_as_Image(imageReq));
+    return _send_frame_builder();
 }
 
 int hyperion_set_register(const char* origin, int priority)
@@ -201,6 +237,11 @@ int _connect_inet_socket(const char* hostname, int port)
         < 0) {
         WARN("setsockopt(SO_RCVTIMEO) failed: %s", strerror(errno));
         return 1;
+    }
+
+    int nodelay = 1;
+    if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) < 0) {
+        WARN("setsockopt(TCP_NODELAY) failed: %s", strerror(errno));
     }
 
     memset(&serv_addr_in, 0, sizeof(serv_addr_in));
