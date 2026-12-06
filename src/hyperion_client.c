@@ -19,6 +19,7 @@
 
 static int _connect_unix_socket(const char* hostname);
 static int _connect_inet_socket(const char* hostname, int port);
+static int _read_exact(int fd, uint8_t* dst, size_t len);
 static int _send_message(const void* buffer, size_t size);
 static int _write_message(const void* buffer, size_t size);
 static bool _parse_reply(hyperionnet_Reply_table_t reply);
@@ -29,6 +30,25 @@ static int _priority = 0;
 static const char* _origin = NULL;
 static bool _connected = false;
 unsigned char recvBuff[1024];
+
+static int _read_exact(int fd, uint8_t* dst, size_t len)
+{
+    size_t offset = 0;
+    while (offset < len) {
+        ssize_t n = read(fd, dst + offset, len - offset);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        offset += (size_t)n;
+    }
+    return 0;
+}
 
 int hyperion_client(const char* origin, const char* hostname, int port, bool unix_socket, int priority)
 {
@@ -47,15 +67,19 @@ int hyperion_client(const char* origin, const char* hostname, int port, bool uni
 
 int hyperion_read()
 {
-    if (!sockfd)
+    int fd = sockfd;
+    if (fd <= 0)
         return -1;
     uint8_t headbuff[4];
-    int n = read(sockfd, headbuff, 4);
-    uint32_t messageSize = ((headbuff[0] << 24) & 0xFF000000) | ((headbuff[1] << 16) & 0x00FF0000) | ((headbuff[2] << 8) & 0x0000FF00) | ((headbuff[3]) & 0x000000FF);
-    if (n < 0 || messageSize >= sizeof(recvBuff))
+    if (_read_exact(fd, headbuff, sizeof(headbuff)) != 0)
         return -1;
-    n = read(sockfd, recvBuff, messageSize);
-    if (n < 0)
+    uint32_t messageSize = ((uint32_t)headbuff[0] << 24)
+        | ((uint32_t)headbuff[1] << 16)
+        | ((uint32_t)headbuff[2] << 8)
+        | (uint32_t)headbuff[3];
+    if (messageSize == 0 || messageSize > sizeof(recvBuff))
+        return -1;
+    if (_read_exact(fd, recvBuff, messageSize) != 0)
         return -1;
     _parse_reply(hyperionnet_Reply_as_root(recvBuff));
     return 0;
@@ -63,10 +87,13 @@ int hyperion_read()
 
 int hyperion_destroy()
 {
-    if (!sockfd)
-        return 0;
-    close(sockfd);
+    int fd = sockfd;
+    _connected = false;
+    _registered = false;
     sockfd = 0;
+    if (fd <= 0)
+        return 0;
+    close(fd);
     return 0;
 }
 
@@ -123,18 +150,46 @@ int hyperion_set_register(const char* origin, int priority)
 
 int _write_message(const void* buffer, size_t size)
 {
-    const uint8_t header[] = {
+    int fd = sockfd;
+    if (fd <= 0)
+        return -1;
+
+    uint8_t header[4] = {
         (uint8_t)((size >> 24) & 0xFF),
         (uint8_t)((size >> 16) & 0xFF),
         (uint8_t)((size >> 8) & 0xFF),
         (uint8_t)(size & 0xFF)
     };
-    const struct iovec iov[] = {
-        { (void*)header, sizeof(header) },
-        { (void*)buffer, size }
-    };
+    struct iovec iov[2];
+    iov[0].iov_base = header;
+    iov[0].iov_len = sizeof(header);
+    iov[1].iov_base = (void*)buffer;
+    iov[1].iov_len = size;
 
-    return writev(sockfd, iov, 2) == (ssize_t)(sizeof(header) + size) ? 0 : -1;
+    int iov_idx = 0;
+    while (iov_idx < 2) {
+        ssize_t written = writev(fd, &iov[iov_idx], 2 - iov_idx);
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (written == 0) {
+            return -1;
+        }
+        size_t rem = (size_t)written;
+        while (iov_idx < 2 && rem >= iov[iov_idx].iov_len) {
+            rem -= iov[iov_idx].iov_len;
+            iov_idx++;
+        }
+        if (iov_idx < 2 && rem > 0) {
+            iov[iov_idx].iov_base = (uint8_t*)iov[iov_idx].iov_base + rem;
+            iov[iov_idx].iov_len -= rem;
+        }
+    }
+
+    return 0;
 }
 
 int _send_message(const void* buffer, size_t size)
