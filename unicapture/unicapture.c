@@ -36,6 +36,35 @@ static void borrow_frame(frame_info_t* output, const frame_info_t* input)
     *output = *input;
 }
 
+// In PIXFMT_ARGB (libyuv little-endian layout: B, G, R, A), byte 3 of each pixel is alpha.
+static bool argb_has_nonzero_alpha(const frame_info_t* frame)
+{
+    const int width = frame->width;
+    const int height = frame->height;
+    const int stride = frame->planes[0].stride;
+    const uint8_t* row = frame->planes[0].buffer;
+    if (!row || width <= 0 || height <= 0 || stride < width * 4) {
+        return true;
+    }
+
+    for (int y = 0; y < height; y++, row += stride) {
+        const uint8_t* p = row;
+        int x = 0;
+        for (; x + 1 < width; x += 2, p += 8) {
+            uint64_t pair;
+            memcpy(&pair, p, sizeof(pair));
+            if (pair & UINT64_C(0xFF000000FF000000)) {
+                return true;
+            }
+        }
+        if (x < width && p[3] != 0) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 int unicapture_init_backend(cap_backend_config_t* config, capture_backend_t* backend, const char* name)
 {
     char* error;
@@ -209,8 +238,13 @@ void* unicapture_run(void* data)
         pixel_format_t target_format = this->target_format;
         pixel_format_t blend_format = (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB) ? PIXFMT_ARGB : PIXFMT_YUV420_SEMI_PLANAR;
 
+        // Skip UI conversion and blending when the ARGB UI overlay is completely transparent over video.
+        bool skip_transparent_ui = (video_frame.pixel_format != PIXFMT_INVALID
+            && ui_frame.pixel_format == PIXFMT_ARGB
+            && !argb_has_nonzero_alpha(&ui_frame));
+
         // Convert frame to suitable video formats
-        if (ui_frame.pixel_format != PIXFMT_INVALID) {
+        if (ui_frame.pixel_format != PIXFMT_INVALID && !skip_transparent_ui) {
             if (ui_frame.pixel_format == blend_format) {
                 borrow_frame(&ui_frame_converted, &ui_frame);
             } else {
