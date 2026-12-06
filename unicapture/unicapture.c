@@ -304,21 +304,21 @@ void* unicapture_run(void* data)
             if (got_frame) {
                 if (blended_frame.pixel_format == target_format) {
                     final_frame = blended_frame;
-                } else {
-                    converter_run(&final_converter, &blended_frame, &final_frame, target_format);
+                } else if (converter_run(&final_converter, &blended_frame, &final_frame, target_format) != 0) {
+                    got_frame = false;
                 }
             }
         } else if (ui_frame_converted.pixel_format != PIXFMT_INVALID) {
             if (ui_frame_converted.pixel_format == target_format) {
                 borrow_frame(&final_frame, &ui_frame_converted);
-            } else {
-                converter_run(&final_converter, &ui_frame_converted, &final_frame, target_format);
+            } else if (converter_run(&final_converter, &ui_frame_converted, &final_frame, target_format) != 0) {
+                got_frame = false;
             }
         } else if (video_frame_converted.pixel_format != PIXFMT_INVALID) {
             if (video_frame_converted.pixel_format == target_format) {
                 borrow_frame(&final_frame, &video_frame_converted);
-            } else {
-                converter_run(&final_converter, &video_frame_converted, &final_frame, target_format);
+            } else if (converter_run(&final_converter, &video_frame_converted, &final_frame, target_format) != 0) {
+                got_frame = false;
             }
         } else {
             got_frame = false;
@@ -343,11 +343,11 @@ void* unicapture_run(void* data)
             INFO("Buffer dumped to: %s", filename);
         }
 
-        if (this->callback != NULL && (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB)) {
+        if (got_frame && this->callback != NULL && (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB)) {
             this->callback(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer);
         }
 
-        if (this->callback_nv12 != NULL && target_format == PIXFMT_YUV420_SEMI_PLANAR) {
+        if (got_frame && this->callback_nv12 != NULL && target_format == PIXFMT_YUV420_SEMI_PLANAR) {
             this->callback_nv12(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer,
                 final_frame.planes[1].buffer, final_frame.planes[0].stride, final_frame.planes[1].stride);
         }
