@@ -9,6 +9,8 @@
 #include <errno.h>
 #include <luna-service2/lunaservice.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -485,9 +487,53 @@ static bool is_game_picture_mode(const char* mode)
     return false;
 }
 
+static bool json_get_int_value(jvalue_ref val, int* out)
+{
+    if (jis_null(val) || !jis_valid(val)) {
+        return false;
+    }
+    if (jis_number(val)) {
+        int32_t num = 0;
+        if (jnumber_get_i32(val, &num) == CONV_OK) {
+            *out = (int)num;
+            return true;
+        }
+        return false;
+    }
+    if (jis_string(val)) {
+        raw_buffer buf = jstring_get(val);
+        bool ok = false;
+        if (buf.m_str && buf.m_len > 0) {
+            char* end = NULL;
+            long parsed = strtol(buf.m_str, &end, 10);
+            if (end != buf.m_str && (*end == '\0' || (size_t)(end - buf.m_str) == buf.m_len)) {
+                *out = (int)parsed;
+                ok = true;
+            }
+        }
+        jstring_free_buffer(buf);
+        return ok;
+    }
+    return false;
+}
+
+static int oled_backlight_to_scale_pct(int backlight, bool screen_off)
+{
+    if (screen_off) {
+        return 0;
+    }
+    if (backlight < 0) {
+        backlight = 0;
+    } else if (backlight > 100) {
+        backlight = 100;
+    }
+    return 25 + (75 * backlight + 50) / 100;
+}
+
 static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg, void* data)
 {
     static int last_game_mode = -1;
+    static int last_scale_pct = -1;
     JSchemaInfo schema;
     jvalue_ref parsed;
     service_t* service = (service_t*)data;
@@ -521,6 +567,34 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
             }
             last_game_mode = is_game;
             jstring_free_buffer(mode_buf);
+        }
+
+        if (service->settings->brightness_sync) {
+            bool screen_off = false;
+            jvalue_ref es_ref = jobject_get(settings_ref, j_cstr_to_buffer("energySaving"));
+            if (!jis_null(es_ref) && jis_valid(es_ref) && jis_string(es_ref)) {
+                raw_buffer es_buf = jstring_get(es_ref);
+                screen_off = (es_buf.m_str && strcmp(es_buf.m_str, "screen_off") == 0);
+                jstring_free_buffer(es_buf);
+            }
+
+            int backlight = 100;
+            bool has_bl = json_get_int_value(jobject_get(settings_ref, j_cstr_to_buffer("backlight")), &backlight)
+                || json_get_int_value(jobject_get(settings_ref, j_cstr_to_buffer("oledLight")), &backlight);
+
+            if (screen_off || has_bl) {
+                int target_pct = oled_backlight_to_scale_pct(backlight, screen_off);
+                if (target_pct != last_scale_pct) {
+                    double scale = target_pct / 100.0;
+                    INFO("picture_callback: backlight=%d screen_off=%d -> scaleOutput=%.2f", backlight, screen_off ? 1 : 0, scale);
+                    int bret = set_brightness_scale(rpc_host, RPC_PORT, scale);
+                    if (bret == 0) {
+                        last_scale_pct = target_pct;
+                    } else {
+                        WARN("picture_callback: set_brightness_scale failed, ret: %d", bret);
+                    }
+                }
+            }
         }
     }
 

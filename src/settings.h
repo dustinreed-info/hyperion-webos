@@ -33,6 +33,7 @@ typedef struct _settings_t {
 
     bool no_hdr;
     bool no_powerstate;
+    bool brightness_sync;
 } settings_t;
 
 void settings_init(settings_t*);

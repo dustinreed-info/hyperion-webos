@@ -25,6 +25,7 @@ void settings_init(settings_t* settings)
 
     settings->no_hdr = false;
     settings->no_powerstate = false;
+    settings->brightness_sync = false;
 
     settings->dump_frames = false;
 }
@@ -86,6 +87,8 @@ int settings_load_json(settings_t* settings, jvalue_ref source)
         jboolean_get(value, &settings->no_hdr);
     if ((value = jobject_get(source, j_cstr_to_buffer("nopowerstate"))) && jis_boolean(value))
         jboolean_get(value, &settings->no_powerstate);
+    if ((value = jobject_get(source, j_cstr_to_buffer("brightness_sync"))) && jis_boolean(value))
+        jboolean_get(value, &settings->brightness_sync);
 
     return 0;
 }
@@ -114,6 +117,7 @@ int settings_save_json(settings_t* settings, jvalue_ref target)
 
     jobject_set(target, j_cstr_to_buffer("nohdr"), jboolean_create(settings->no_hdr));
     jobject_set(target, j_cstr_to_buffer("nopowerstate"), jboolean_create(settings->no_powerstate));
+    jobject_set(target, j_cstr_to_buffer("brightness_sync"), jboolean_create(settings->brightness_sync));
 
     return 0;
 }
