@@ -19,6 +19,7 @@ void settings_init(settings_t* settings)
     settings->send_nv12 = false;
     settings->no_video = false;
     settings->no_gui = false;
+    settings->ui_fallback = false;
     settings->autostart = false;
     settings->vsync = true;
 
@@ -76,6 +77,8 @@ int settings_load_json(settings_t* settings, jvalue_ref source)
         jboolean_get(value, &settings->no_video);
     if ((value = jobject_get(source, j_cstr_to_buffer("nogui"))) && jis_boolean(value))
         jboolean_get(value, &settings->no_gui);
+    if ((value = jobject_get(source, j_cstr_to_buffer("ui_fallback"))) && jis_boolean(value))
+        jboolean_get(value, &settings->ui_fallback);
     if ((value = jobject_get(source, j_cstr_to_buffer("autostart"))) && jis_boolean(value))
         jboolean_get(value, &settings->autostart);
 
@@ -106,6 +109,7 @@ int settings_save_json(settings_t* settings, jvalue_ref target)
     jobject_set(target, j_cstr_to_buffer("vsync"), jboolean_create(settings->vsync));
     jobject_set(target, j_cstr_to_buffer("novideo"), jboolean_create(settings->no_video));
     jobject_set(target, j_cstr_to_buffer("nogui"), jboolean_create(settings->no_gui));
+    jobject_set(target, j_cstr_to_buffer("ui_fallback"), jboolean_create(settings->ui_fallback));
     jobject_set(target, j_cstr_to_buffer("autostart"), jboolean_create(settings->autostart));
 
     jobject_set(target, j_cstr_to_buffer("nohdr"), jboolean_create(settings->no_hdr));

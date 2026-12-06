@@ -25,6 +25,7 @@ typedef struct _settings_t {
 
     bool no_video;
     bool no_gui;
+    bool ui_fallback;
 
     bool autostart;
 

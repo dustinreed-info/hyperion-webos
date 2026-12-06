@@ -102,6 +102,7 @@ typedef struct _unicapture_state {
     void* callback_data;
 
     bool dump_frames;
+    bool ui_fallback;
 
     struct {
         double framerate;

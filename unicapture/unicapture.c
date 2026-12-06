@@ -65,6 +65,41 @@ static bool argb_has_nonzero_alpha(const frame_info_t* frame)
     return false;
 }
 
+// Returns true when an NV12 Y plane contains only black/near-black pixels (Y <= 20).
+static bool nv12_frame_is_blank(const frame_info_t* frame)
+{
+    const int width = frame->width;
+    const int height = frame->height;
+    const int stride = frame->planes[0].stride;
+    const uint8_t* row = frame->planes[0].buffer;
+    if (!row || width <= 0 || height <= 0 || stride < width) {
+        return true;
+    }
+
+    for (int y = 0; y < height; y++, row += stride) {
+        const uint8_t* p = row;
+        int x = 0;
+        for (; x + 7 < width; x += 8, p += 8) {
+            uint64_t chunk;
+            memcpy(&chunk, p, sizeof(chunk));
+            if (chunk & UINT64_C(0xE0E0E0E0E0E0E0E0)) {
+                return false;
+            }
+            if (p[0] > 20 || p[1] > 20 || p[2] > 20 || p[3] > 20
+                || p[4] > 20 || p[5] > 20 || p[6] > 20 || p[7] > 20) {
+                return false;
+            }
+        }
+        for (; x < width; x++, p++) {
+            if (*p > 20) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 int unicapture_init_backend(cap_backend_config_t* config, capture_backend_t* backend, const char* name)
 {
     char* error;
@@ -220,17 +255,22 @@ void* unicapture_run(void* data)
         frame_info_t video_frame = { PIXFMT_INVALID };
         frame_info_t video_frame_converted = { PIXFMT_INVALID };
 
-        // Capture frames
-        if (this->ui_capture_running) {
-            if ((ret = ui_capture->acquire_frame(ui_capture->state, &ui_frame)) != 0) {
-                ui_frame.pixel_format = PIXFMT_INVALID;
-            }
-        }
-
+        // Capture video first so ui_fallback can skip expensive UI readbacks while video is active.
         if (this->video_capture_running) {
             if ((ret = video_capture->acquire_frame(video_capture->state, &video_frame)) != 0) {
                 DBG("video_capture acquire_frame failed: %d", ret);
                 video_frame.pixel_format = PIXFMT_INVALID;
+            }
+        }
+
+        bool need_ui_capture = this->ui_capture_running
+            && (!this->ui_fallback
+                || video_frame.pixel_format == PIXFMT_INVALID
+                || (video_frame.pixel_format == PIXFMT_YUV420_SEMI_PLANAR && nv12_frame_is_blank(&video_frame)));
+
+        if (need_ui_capture) {
+            if ((ret = ui_capture->acquire_frame(ui_capture->state, &ui_frame)) != 0) {
+                ui_frame.pixel_format = PIXFMT_INVALID;
             }
         }
 

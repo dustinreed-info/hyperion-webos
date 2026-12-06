@@ -89,6 +89,7 @@ int service_init(service_t* service, settings_t* settings)
     service->unicapture.callback_nv12 = &service_feed_nv12_frame;
     service->unicapture.callback_data = (void*)service;
     service->unicapture.dump_frames = settings->dump_frames;
+    service->unicapture.ui_fallback = settings->ui_fallback;
 
     service_init_backends(service);
 
