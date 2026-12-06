@@ -223,3 +223,38 @@ int set_hdr_state(char* host, ushort rpc_port, DynamicRange range)
     j_release(&post_body);
     return ret;
 }
+
+int set_smoothing_time(char* host, ushort rpc_port, int time_ms)
+{
+    int ret = 0;
+
+    if (daemon_flavor == DAEMON_NOT_SET || daemon_flavor == DAEMON_INVALID) {
+        if ((ret = get_daemon_flavor(host, rpc_port, &daemon_flavor)) != 0) {
+            ERR("set_smoothing_time: Failed to fetch daemon flavor, ret: %d", ret);
+            return -1;
+        }
+        INFO("Detected daemon flavor: %d (%s)", daemon_flavor, daemon_to_string(daemon_flavor));
+    }
+
+    if (daemon_flavor != DAEMON_HYPERHDR) {
+        return -2;
+    }
+
+    jvalue_ref response_body_jval = jinvalid();
+    jvalue_ref post_body = jobject_create();
+
+    jobject_set(post_body, j_cstr_to_buffer("command"), jstring_create("smoothing"));
+    jobject_set(post_body, j_cstr_to_buffer("subcommand"), jstring_create("all"));
+    jobject_set(post_body, j_cstr_to_buffer("time"), jnumber_create_i32(time_ms));
+
+    if ((ret = send_rpc_message(host, rpc_port, post_body, &response_body_jval)) != 0) {
+        WARN("set_smoothing_time: Failed to send RPC message, code: %d", ret);
+        ret = -3;
+    }
+
+    if (jis_valid(response_body_jval)) {
+        j_release(&response_body_jval);
+    }
+    j_release(&post_body);
+    return ret;
+}

@@ -469,15 +469,28 @@ static bool videooutput_callback(LSHandle* sh __attribute__((unused)), LSMessage
     return true;
 }
 
+static bool is_game_picture_mode(const char* mode)
+{
+    if (!mode) {
+        return false;
+    }
+    for (const char* p = mode; *p != '\0'; p++) {
+        if ((p[0] == 'g' || p[0] == 'G')
+            && (p[1] == 'a' || p[1] == 'A')
+            && (p[2] == 'm' || p[2] == 'M')
+            && (p[3] == 'e' || p[3] == 'E')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg, void* data)
 {
+    static int last_game_mode = -1;
     JSchemaInfo schema;
     jvalue_ref parsed;
     service_t* service = (service_t*)data;
-
-    if (service->settings->no_hdr) {
-        return false;
-    }
 
     // INFO("getSystemSettings/picture status callback message: %s", LSMessageGetPayload(msg));
 
@@ -488,6 +501,32 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
     if (jis_null(parsed)) {
         j_release(&parsed);
         return false; // was true; why?
+    }
+
+    char* rpc_host = service->settings->unix_socket ? "127.0.0.1" : service->settings->address;
+
+    // Switch HyperHDR smoothing between low-latency Game mode (30ms) and saved profile (0 = restore)
+    jvalue_ref settings_ref = jobject_get(parsed, j_cstr_to_buffer("settings"));
+    if (!jis_null(settings_ref) && jis_valid(settings_ref)) {
+        jvalue_ref mode_ref = jobject_get(settings_ref, j_cstr_to_buffer("pictureMode"));
+        if (!jis_null(mode_ref) && jis_valid(mode_ref) && jis_string(mode_ref)) {
+            raw_buffer mode_buf = jstring_get(mode_ref);
+            int is_game = is_game_picture_mode(mode_buf.m_str) ? 1 : 0;
+            if ((last_game_mode == -1 && is_game == 1) || (last_game_mode != -1 && is_game != last_game_mode)) {
+                INFO("picture_callback: pictureMode=%s -> %s smoothing", mode_buf.m_str, is_game ? "game (30ms)" : "default");
+                int sret = set_smoothing_time(rpc_host, RPC_PORT, is_game ? 30 : 0);
+                if (sret != 0) {
+                    WARN("picture_callback: set_smoothing_time failed, ret: %d", sret);
+                }
+            }
+            last_game_mode = is_game;
+            jstring_free_buffer(mode_buf);
+        }
+    }
+
+    if (service->settings->no_hdr) {
+        j_release(&parsed);
+        return true;
     }
 
     // Get to the information we want (dynamicRange)
@@ -507,7 +546,7 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
     INFO("picture_callback: dynamicRange: %s", dynamic_range_str);
 
     DynamicRange range = get_dynamic_range(dynamic_range_str);
-    int ret = set_hdr_state(service->settings->unix_socket ? "127.0.0.1" : service->settings->address, RPC_PORT, range);
+    int ret = set_hdr_state(rpc_host, RPC_PORT, range);
     if (ret != 0) {
         ERR("videooutput_callback: set_hdr_state failed, ret: %d", ret);
     }

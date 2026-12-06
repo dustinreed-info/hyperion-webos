@@ -24,3 +24,4 @@ int send_rpc_message(char* host, ushort rpc_port, jvalue_ref post_body_jval, jva
 int get_daemon_flavor(char* host, ushort rpc_port, AmbientLightingDaemon* flavor);
 DynamicRange get_dynamic_range(const char* dynamic_range);
 int set_hdr_state(char* host, ushort rpc_port, DynamicRange range);
+int set_smoothing_time(char* host, ushort rpc_port, int time_ms);
