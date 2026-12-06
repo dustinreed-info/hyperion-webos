@@ -5,8 +5,10 @@
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -19,6 +21,7 @@
 
 static int _connect_unix_socket(const char* hostname);
 static int _connect_inet_socket(const char* hostname, int port);
+static int _read_exact(int fd, uint8_t* dst, size_t len);
 static int _send_message(const void* buffer, size_t size);
 static int _write_message(const void* buffer, size_t size);
 static bool _parse_reply(hyperionnet_Reply_table_t reply);
@@ -29,6 +32,61 @@ static int _priority = 0;
 static const char* _origin = NULL;
 static bool _connected = false;
 unsigned char recvBuff[1024];
+
+// Reusable frame serializer state (accessed only on the capture thread).
+static flatbuffers_builder_t _frame_builder;
+static bool _frame_builder_initialized = false;
+static uint8_t* _tx_buf = NULL;
+static size_t _tx_cap = 0;
+
+static void _reset_frame_builder(void)
+{
+    if (!_frame_builder_initialized) {
+        flatcc_builder_init(&_frame_builder);
+        _frame_builder_initialized = true;
+    } else {
+        flatcc_builder_reset(&_frame_builder);
+    }
+}
+
+static int _send_frame_builder(void)
+{
+    size_t size = flatcc_builder_get_buffer_size(&_frame_builder);
+    if (size == 0) {
+        return -1;
+    }
+    if (_tx_cap < size) {
+        uint8_t* new_buf = realloc(_tx_buf, size);
+        if (!new_buf) {
+            return -1;
+        }
+        _tx_buf = new_buf;
+        _tx_cap = size;
+    }
+    if (!flatcc_builder_copy_buffer(&_frame_builder, _tx_buf, size)) {
+        return -1;
+    }
+    return _send_message(_tx_buf, size);
+}
+
+static int _read_exact(int fd, uint8_t* dst, size_t len)
+{
+    size_t offset = 0;
+    while (offset < len) {
+        ssize_t n = read(fd, dst + offset, len - offset);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            return -1;
+        }
+        offset += (size_t)n;
+    }
+    return 0;
+}
 
 int hyperion_client(const char* origin, const char* hostname, int port, bool unix_socket, int priority)
 {
@@ -47,15 +105,19 @@ int hyperion_client(const char* origin, const char* hostname, int port, bool uni
 
 int hyperion_read()
 {
-    if (!sockfd)
+    int fd = sockfd;
+    if (fd <= 0)
         return -1;
     uint8_t headbuff[4];
-    int n = read(sockfd, headbuff, 4);
-    uint32_t messageSize = ((headbuff[0] << 24) & 0xFF000000) | ((headbuff[1] << 16) & 0x00FF0000) | ((headbuff[2] << 8) & 0x0000FF00) | ((headbuff[3]) & 0x000000FF);
-    if (n < 0 || messageSize >= sizeof(recvBuff))
+    if (_read_exact(fd, headbuff, sizeof(headbuff)) != 0)
         return -1;
-    n = read(sockfd, recvBuff, messageSize);
-    if (n < 0)
+    uint32_t messageSize = ((uint32_t)headbuff[0] << 24)
+        | ((uint32_t)headbuff[1] << 16)
+        | ((uint32_t)headbuff[2] << 8)
+        | (uint32_t)headbuff[3];
+    if (messageSize == 0 || messageSize > sizeof(recvBuff))
+        return -1;
+    if (_read_exact(fd, recvBuff, messageSize) != 0)
         return -1;
     _parse_reply(hyperionnet_Reply_as_root(recvBuff));
     return 0;
@@ -63,44 +125,45 @@ int hyperion_read()
 
 int hyperion_destroy()
 {
-    if (!sockfd)
-        return 0;
-    close(sockfd);
+    int fd = sockfd;
+    _connected = false;
+    _registered = false;
     sockfd = 0;
+    if (fd <= 0)
+        return 0;
+    close(fd);
     return 0;
 }
 
 int hyperion_set_image(const unsigned char* image, int width, int height)
 {
-    flatbuffers_builder_t B;
-    flatcc_builder_init(&B);
-    flatbuffers_uint8_vec_ref_t imgData = flatcc_builder_create_type_vector(&B, image, width * height * 3);
-    hyperionnet_RawImage_ref_t rawImg = hyperionnet_RawImage_create(&B, imgData, width, height);
-    hyperionnet_Image_ref_t imageReq = hyperionnet_Image_create(&B, hyperionnet_ImageType_as_RawImage(rawImg), -1);
-    hyperionnet_Request_create_as_root(&B, hyperionnet_Command_as_Image(imageReq));
-    size_t size;
-    void* buf = flatcc_builder_finalize_buffer(&B, &size);
-    int ret = _send_message(buf, size);
-    free(buf);
-    flatcc_builder_clear(&B);
-    return ret;
+    if (sockfd <= 0 || !_connected)
+        return 0;
+    if (!_registered)
+        return hyperion_set_register(_origin, _priority);
+
+    _reset_frame_builder();
+    flatbuffers_uint8_vec_ref_t imgData = flatcc_builder_create_type_vector(&_frame_builder, image, (size_t)width * (size_t)height * 3);
+    hyperionnet_RawImage_ref_t rawImg = hyperionnet_RawImage_create(&_frame_builder, imgData, width, height);
+    hyperionnet_Image_ref_t imageReq = hyperionnet_Image_create(&_frame_builder, hyperionnet_ImageType_as_RawImage(rawImg), -1);
+    hyperionnet_Request_create_as_root(&_frame_builder, hyperionnet_Command_as_Image(imageReq));
+    return _send_frame_builder();
 }
 
 int hyperion_set_nv12_image(const uint8_t* y, const uint8_t* uv, int width, int height, int stride_y, int stride_uv)
 {
-    flatbuffers_builder_t B;
-    flatcc_builder_init(&B);
-    flatbuffers_uint8_vec_ref_t yData = flatcc_builder_create_type_vector(&B, y, stride_y * height);
-    flatbuffers_uint8_vec_ref_t uvData = flatcc_builder_create_type_vector(&B, uv, stride_uv * height / 2);
-    hyperionnet_RawImage_ref_t nv12Img = hyperionnet_NV12Image_create(&B, yData, uvData, width, height, stride_y, stride_uv);
-    hyperionnet_Image_ref_t imageReq = hyperionnet_Image_create(&B, hyperionnet_ImageType_as_NV12Image(nv12Img), -1);
-    hyperionnet_Request_create_as_root(&B, hyperionnet_Command_as_Image(imageReq));
-    size_t size;
-    void* buf = flatcc_builder_finalize_buffer(&B, &size);
-    int ret = _send_message(buf, size);
-    free(buf);
-    flatcc_builder_clear(&B);
-    return ret;
+    if (sockfd <= 0 || !_connected)
+        return 0;
+    if (!_registered)
+        return hyperion_set_register(_origin, _priority);
+
+    _reset_frame_builder();
+    flatbuffers_uint8_vec_ref_t yData = flatcc_builder_create_type_vector(&_frame_builder, y, (size_t)stride_y * (size_t)height);
+    flatbuffers_uint8_vec_ref_t uvData = flatcc_builder_create_type_vector(&_frame_builder, uv, (size_t)stride_uv * (size_t)height / 2);
+    hyperionnet_RawImage_ref_t nv12Img = hyperionnet_NV12Image_create(&_frame_builder, yData, uvData, width, height, stride_y, stride_uv);
+    hyperionnet_Image_ref_t imageReq = hyperionnet_Image_create(&_frame_builder, hyperionnet_ImageType_as_NV12Image(nv12Img), -1);
+    hyperionnet_Request_create_as_root(&_frame_builder, hyperionnet_Command_as_Image(imageReq));
+    return _send_frame_builder();
 }
 
 int hyperion_set_register(const char* origin, int priority)
@@ -123,18 +186,46 @@ int hyperion_set_register(const char* origin, int priority)
 
 int _write_message(const void* buffer, size_t size)
 {
-    const uint8_t header[] = {
+    int fd = sockfd;
+    if (fd <= 0)
+        return -1;
+
+    uint8_t header[4] = {
         (uint8_t)((size >> 24) & 0xFF),
         (uint8_t)((size >> 16) & 0xFF),
         (uint8_t)((size >> 8) & 0xFF),
         (uint8_t)(size & 0xFF)
     };
-    const struct iovec iov[] = {
-        { (void*)header, sizeof(header) },
-        { (void*)buffer, size }
-    };
+    struct iovec iov[2];
+    iov[0].iov_base = header;
+    iov[0].iov_len = sizeof(header);
+    iov[1].iov_base = (void*)buffer;
+    iov[1].iov_len = size;
 
-    return writev(sockfd, iov, 2) == (ssize_t)(sizeof(header) + size) ? 0 : -1;
+    int iov_idx = 0;
+    while (iov_idx < 2) {
+        ssize_t written = writev(fd, &iov[iov_idx], 2 - iov_idx);
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (written == 0) {
+            return -1;
+        }
+        size_t rem = (size_t)written;
+        while (iov_idx < 2 && rem >= iov[iov_idx].iov_len) {
+            rem -= iov[iov_idx].iov_len;
+            iov_idx++;
+        }
+        if (iov_idx < 2 && rem > 0) {
+            iov[iov_idx].iov_base = (uint8_t*)iov[iov_idx].iov_base + rem;
+            iov[iov_idx].iov_len -= rem;
+        }
+    }
+
+    return 0;
 }
 
 int _send_message(const void* buffer, size_t size)
@@ -203,6 +294,11 @@ int _connect_inet_socket(const char* hostname, int port)
         return 1;
     }
 
+    int nodelay = 1;
+    if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) < 0) {
+        WARN("setsockopt(TCP_NODELAY) failed: %s", strerror(errno));
+    }
+
     memset(&serv_addr_in, 0, sizeof(serv_addr_in));
 
     serv_addr_in.sin_family = AF_INET;
@@ -246,6 +342,11 @@ int _connect_unix_socket(const char* hostname)
         < 0) {
         WARN("setsockopt(SO_RCVTIMEO) failed: %s", strerror(errno));
         return 1;
+    }
+
+    int nodelay = 1;
+    if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) < 0) {
+        WARN("setsockopt(TCP_NODELAY) failed: %s", strerror(errno));
     }
 
     memset(&serv_addr_un, 0, sizeof(serv_addr_un));
