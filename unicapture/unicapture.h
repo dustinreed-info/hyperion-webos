@@ -93,6 +93,8 @@ typedef struct _unicapture_state {
     bool video_capture_running;
 
     bool vsync_thread_running;
+    bool vsync_pending;
+    bool vsync_sync_initialized;
     pthread_t vsync_thread;
     pthread_mutex_t vsync_lock;
     pthread_cond_t vsync_cond;

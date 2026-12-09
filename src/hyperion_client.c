@@ -1,11 +1,13 @@
 #include "hyperion_client.h"
 #include "log.h"
+#include "utils.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,11 +28,13 @@ static int _send_message(const void* buffer, size_t size);
 static int _write_message(const void* buffer, size_t size);
 static bool _parse_reply(hyperionnet_Reply_table_t reply);
 
-static int sockfd;
+static pthread_mutex_t _tx_lock = PTHREAD_MUTEX_INITIALIZER;
+static int sockfd = -1;
 static bool _registered = false;
 static int _priority = 0;
 static const char* _origin = NULL;
 static bool _connected = false;
+static uint64_t _last_register_us = 0;
 unsigned char recvBuff[1024];
 
 // Reusable frame serializer state (accessed only on the capture thread).
@@ -51,7 +55,13 @@ static void _reset_frame_builder(void)
 
 static int _send_frame_builder(void)
 {
-    size_t size = flatcc_builder_get_buffer_size(&_frame_builder);
+    size_t size = 0;
+    void* direct_buf = flatcc_builder_get_direct_buffer(&_frame_builder, &size);
+    if (direct_buf && size > 0) {
+        return _send_message(direct_buf, size);
+    }
+
+    size = flatcc_builder_get_buffer_size(&_frame_builder);
     if (size == 0) {
         return -1;
     }
@@ -67,6 +77,17 @@ static int _send_frame_builder(void)
         return -1;
     }
     return _send_message(_tx_buf, size);
+}
+
+static int _maybe_register(void)
+{
+    uint64_t now = getticks_us();
+    uint64_t last = __atomic_load_n(&_last_register_us, __ATOMIC_RELAXED);
+    if (last != 0 && (now - last) < 250000) {
+        return 0;
+    }
+    __atomic_store_n(&_last_register_us, now, __ATOMIC_RELAXED);
+    return hyperion_set_register(_origin, _priority);
 }
 
 static int _read_exact(int fd, uint8_t* dst, size_t len)
@@ -92,21 +113,26 @@ int hyperion_client(const char* origin, const char* hostname, int port, bool uni
 {
     _origin = origin;
     _priority = priority;
-    _connected = false;
-    _registered = false;
-    sockfd = 0;
+    __atomic_store_n(&_connected, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&_registered, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&_last_register_us, 0, __ATOMIC_RELAXED);
 
-    if (unix_socket) {
-        return _connect_unix_socket(hostname);
-    } else {
-        return _connect_inet_socket(hostname, port);
+    pthread_mutex_lock(&_tx_lock);
+    sockfd = -1;
+    pthread_mutex_unlock(&_tx_lock);
+
+    int ret = unix_socket ? _connect_unix_socket(hostname) : _connect_inet_socket(hostname, port);
+    if (ret == 0) {
+        __atomic_store_n(&_last_register_us, getticks_us(), __ATOMIC_RELAXED);
+        (void)hyperion_set_register(_origin, _priority);
     }
+    return ret;
 }
 
-int hyperion_read()
+int hyperion_read(void)
 {
-    int fd = sockfd;
-    if (fd <= 0)
+    int fd = __atomic_load_n(&sockfd, __ATOMIC_ACQUIRE);
+    if (fd < 0)
         return -1;
     uint8_t headbuff[4];
     if (_read_exact(fd, headbuff, sizeof(headbuff)) != 0)
@@ -123,24 +149,40 @@ int hyperion_read()
     return 0;
 }
 
-int hyperion_destroy()
+void hyperion_shutdown(void)
 {
+    pthread_mutex_lock(&_tx_lock);
     int fd = sockfd;
-    _connected = false;
-    _registered = false;
-    sockfd = 0;
-    if (fd <= 0)
+    __atomic_store_n(&_connected, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&_registered, false, __ATOMIC_RELEASE);
+    if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&_tx_lock);
+}
+
+int hyperion_destroy(void)
+{
+    pthread_mutex_lock(&_tx_lock);
+    int fd = sockfd;
+    __atomic_store_n(&sockfd, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&_connected, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&_registered, false, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&_tx_lock);
+
+    if (fd < 0)
         return 0;
+    shutdown(fd, SHUT_RDWR);
     close(fd);
     return 0;
 }
 
 int hyperion_set_image(const unsigned char* image, int width, int height)
 {
-    if (sockfd <= 0 || !_connected)
+    if (__atomic_load_n(&sockfd, __ATOMIC_ACQUIRE) < 0 || !__atomic_load_n(&_connected, __ATOMIC_ACQUIRE))
         return 0;
-    if (!_registered)
-        return hyperion_set_register(_origin, _priority);
+    if (!__atomic_load_n(&_registered, __ATOMIC_ACQUIRE))
+        return _maybe_register();
 
     _reset_frame_builder();
     flatbuffers_uint8_vec_ref_t imgData = flatcc_builder_create_type_vector(&_frame_builder, image, (size_t)width * (size_t)height * 3);
@@ -152,10 +194,10 @@ int hyperion_set_image(const unsigned char* image, int width, int height)
 
 int hyperion_set_nv12_image(const uint8_t* y, const uint8_t* uv, int width, int height, int stride_y, int stride_uv)
 {
-    if (sockfd <= 0 || !_connected)
+    if (__atomic_load_n(&sockfd, __ATOMIC_ACQUIRE) < 0 || !__atomic_load_n(&_connected, __ATOMIC_ACQUIRE))
         return 0;
-    if (!_registered)
-        return hyperion_set_register(_origin, _priority);
+    if (!__atomic_load_n(&_registered, __ATOMIC_ACQUIRE))
+        return _maybe_register();
 
     _reset_frame_builder();
     flatbuffers_uint8_vec_ref_t yData = flatcc_builder_create_type_vector(&_frame_builder, y, (size_t)stride_y * (size_t)height);
@@ -168,27 +210,37 @@ int hyperion_set_nv12_image(const uint8_t* y, const uint8_t* uv, int width, int 
 
 int hyperion_set_register(const char* origin, int priority)
 {
-    if (!sockfd)
+    if (__atomic_load_n(&sockfd, __ATOMIC_ACQUIRE) < 0)
         return 0;
     flatbuffers_builder_t B;
     flatcc_builder_init(&B);
     hyperionnet_Register_ref_t registerReq = hyperionnet_Register_create(&B, flatcc_builder_create_string_str(&B, origin), priority);
     hyperionnet_Request_create_as_root(&B, hyperionnet_Command_as_Register(registerReq));
 
-    size_t size;
-    void* buf = flatcc_builder_finalize_buffer(&B, &size);
-    int ret = _write_message(buf, size);
+    size_t size = 0;
+    void* buf = flatcc_builder_get_direct_buffer(&B, &size);
+    bool owned = false;
+    if (!buf || size == 0) {
+        buf = flatcc_builder_finalize_buffer(&B, &size);
+        owned = true;
+    }
+    int ret = (buf && size > 0) ? _write_message(buf, size) : -1;
 
-    free(buf);
+    if (owned) {
+        free(buf);
+    }
     flatcc_builder_clear(&B);
     return ret;
 }
 
 int _write_message(const void* buffer, size_t size)
 {
+    pthread_mutex_lock(&_tx_lock);
     int fd = sockfd;
-    if (fd <= 0)
+    if (fd < 0) {
+        pthread_mutex_unlock(&_tx_lock);
         return -1;
+    }
 
     uint8_t header[4] = {
         (uint8_t)((size >> 24) & 0xFF),
@@ -203,16 +255,23 @@ int _write_message(const void* buffer, size_t size)
     iov[1].iov_len = size;
 
     int iov_idx = 0;
+    int ret = 0;
     while (iov_idx < 2) {
-        ssize_t written = writev(fd, &iov[iov_idx], 2 - iov_idx);
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = &iov[iov_idx];
+        msg.msg_iovlen = (size_t)(2 - iov_idx);
+        ssize_t written = sendmsg(fd, &msg, MSG_NOSIGNAL);
         if (written < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            return -1;
+            ret = -1;
+            break;
         }
         if (written == 0) {
-            return -1;
+            ret = -1;
+            break;
         }
         size_t rem = (size_t)written;
         while (iov_idx < 2 && rem >= iov[iov_idx].iov_len) {
@@ -225,18 +284,19 @@ int _write_message(const void* buffer, size_t size)
         }
     }
 
-    return 0;
+    pthread_mutex_unlock(&_tx_lock);
+    return ret;
 }
 
 int _send_message(const void* buffer, size_t size)
 {
-    if (!sockfd)
+    if (__atomic_load_n(&sockfd, __ATOMIC_ACQUIRE) < 0)
         return 0;
-    if (!_connected)
+    if (!__atomic_load_n(&_connected, __ATOMIC_ACQUIRE))
         return 0;
 
-    if (!_registered) {
-        return hyperion_set_register(_origin, _priority);
+    if (!__atomic_load_n(&_registered, __ATOMIC_ACQUIRE)) {
+        return _maybe_register();
     }
 
     return _write_message(buffer, size);
@@ -256,7 +316,7 @@ bool _parse_reply(hyperionnet_Reply_table_t reply)
 
         // We got a registered reply.
         if (registered == _priority) {
-            _registered = true;
+            __atomic_store_n(&_registered, true, __ATOMIC_RELEASE);
         }
 
         return true;
@@ -271,8 +331,8 @@ bool _parse_reply(hyperionnet_Reply_table_t reply)
 int _connect_inet_socket(const char* hostname, int port)
 {
     struct sockaddr_in serv_addr_in;
-
-    if ((sockfd = socket(AF_INET, SOCK_STREAM, 0)) == -1) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == -1) {
         WARN("Could not create socket: %s", strerror(errno));
         return 1;
     }
@@ -280,40 +340,44 @@ int _connect_inet_socket(const char* hostname, int port)
     timeout.tv_sec = 1;
     timeout.tv_usec = 0;
 
-    if (setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout,
-            sizeof(timeout))
-        < 0) {
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout, sizeof(timeout)) < 0) {
         WARN("setsockopt(SO_SNDTIMEO) failed: %s", strerror(errno));
+        close(fd);
         return 1;
     }
 
-    if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout,
-            sizeof(timeout))
-        < 0) {
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout)) < 0) {
         WARN("setsockopt(SO_RCVTIMEO) failed: %s", strerror(errno));
+        close(fd);
         return 1;
     }
 
     int nodelay = 1;
-    if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) < 0) {
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) < 0) {
         WARN("setsockopt(TCP_NODELAY) failed: %s", strerror(errno));
     }
 
     memset(&serv_addr_in, 0, sizeof(serv_addr_in));
 
     serv_addr_in.sin_family = AF_INET;
-    serv_addr_in.sin_port = htons(port);
+    serv_addr_in.sin_port = htons((uint16_t)port);
 
     if (inet_pton(AF_INET, hostname, &serv_addr_in.sin_addr) <= 0) {
         WARN("inet_pton error occured (hostname: %s): %s", hostname, strerror(errno));
+        close(fd);
         return 1;
     }
 
-    if (connect(sockfd, (struct sockaddr*)&serv_addr_in, sizeof(serv_addr_in)) < 0) {
+    if (connect(fd, (struct sockaddr*)&serv_addr_in, sizeof(serv_addr_in)) < 0) {
         WARN("connect() to %s:%d failed: %s", hostname, port, strerror(errno));
+        close(fd);
         return 1;
     }
-    _connected = true;
+
+    pthread_mutex_lock(&_tx_lock);
+    __atomic_store_n(&sockfd, fd, __ATOMIC_RELEASE);
+    __atomic_store_n(&_connected, true, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&_tx_lock);
 
     return 0;
 }
@@ -321,8 +385,8 @@ int _connect_inet_socket(const char* hostname, int port)
 int _connect_unix_socket(const char* hostname)
 {
     struct sockaddr_un serv_addr_un;
-
-    if ((sockfd = socket(AF_UNIX, SOCK_STREAM, 0)) == -1) {
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd == -1) {
         WARN("Could not create socket: %s", strerror(errno));
         return 1;
     }
@@ -330,35 +394,33 @@ int _connect_unix_socket(const char* hostname)
     timeout.tv_sec = 1;
     timeout.tv_usec = 0;
 
-    if (setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout,
-            sizeof(timeout))
-        < 0) {
+    if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, (char*)&timeout, sizeof(timeout)) < 0) {
         WARN("setsockopt(SO_SNDTIMEO) failed: %s", strerror(errno));
+        close(fd);
         return 1;
     }
 
-    if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout,
-            sizeof(timeout))
-        < 0) {
+    if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, (char*)&timeout, sizeof(timeout)) < 0) {
         WARN("setsockopt(SO_RCVTIMEO) failed: %s", strerror(errno));
+        close(fd);
         return 1;
-    }
-
-    int nodelay = 1;
-    if (setsockopt(sockfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) < 0) {
-        WARN("setsockopt(TCP_NODELAY) failed: %s", strerror(errno));
     }
 
     memset(&serv_addr_un, 0, sizeof(serv_addr_un));
 
     serv_addr_un.sun_family = AF_LOCAL;
-    strcpy(serv_addr_un.sun_path, hostname);
+    snprintf(serv_addr_un.sun_path, sizeof(serv_addr_un.sun_path), "%s", hostname);
 
-    if (connect(sockfd, (struct sockaddr*)&serv_addr_un, sizeof(serv_addr_un)) < 0) {
+    if (connect(fd, (struct sockaddr*)&serv_addr_un, sizeof(serv_addr_un)) < 0) {
         WARN("connect() to unix socket %s failed: %s", hostname, strerror(errno));
+        close(fd);
         return 1;
     }
-    _connected = true;
+
+    pthread_mutex_lock(&_tx_lock);
+    __atomic_store_n(&sockfd, fd, __ATOMIC_RELEASE);
+    __atomic_store_n(&_connected, true, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&_tx_lock);
 
     return 0;
 }

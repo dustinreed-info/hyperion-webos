@@ -180,9 +180,14 @@ void* unicapture_vsync_handler(void* data)
             usleep(1000000 / (this->fps == 0 ? 30 : this->fps));
         }
         pthread_mutex_lock(&this->vsync_lock);
+        this->vsync_pending = true;
         pthread_cond_signal(&this->vsync_cond);
         pthread_mutex_unlock(&this->vsync_lock);
     }
+
+    pthread_mutex_lock(&this->vsync_lock);
+    pthread_cond_broadcast(&this->vsync_cond);
+    pthread_mutex_unlock(&this->vsync_lock);
 
     INFO("vsync thread finished");
 
@@ -209,8 +214,12 @@ void* unicapture_run(void* data)
     converter_init(&video_converter);
     converter_init(&final_converter);
 
-    pthread_mutex_init(&this->vsync_lock, NULL);
-    pthread_cond_init(&this->vsync_cond, NULL);
+    uint32_t blank_video_streak = 0;
+    const uint32_t UI_FALLBACK_BLANK_FRAMES = 5;
+
+    pthread_mutex_lock(&this->vsync_lock);
+    this->vsync_pending = false;
+    pthread_mutex_unlock(&this->vsync_lock);
 
     frame_info_t blended_frame = { PIXFMT_INVALID };
     frame_info_t final_frame = { PIXFMT_INVALID };
@@ -246,8 +255,14 @@ void* unicapture_run(void* data)
         uint64_t frame_start = getticks_us();
 
         pthread_mutex_lock(&this->vsync_lock);
-        pthread_cond_wait(&this->vsync_cond, &this->vsync_lock);
+        while (this->running && !this->vsync_pending) {
+            pthread_cond_wait(&this->vsync_cond, &this->vsync_lock);
+        }
+        this->vsync_pending = false;
         pthread_mutex_unlock(&this->vsync_lock);
+        if (!this->running) {
+            break;
+        }
         uint64_t frame_wait = getticks_us();
 
         frame_info_t ui_frame = { PIXFMT_INVALID };
@@ -263,10 +278,20 @@ void* unicapture_run(void* data)
             }
         }
 
+        bool video_blank = (video_frame.pixel_format == PIXFMT_INVALID)
+            || (video_frame.pixel_format == PIXFMT_YUV420_SEMI_PLANAR && nv12_frame_is_blank(&video_frame));
+        if (video_blank) {
+            if (blank_video_streak < UI_FALLBACK_BLANK_FRAMES) {
+                blank_video_streak++;
+            }
+        } else {
+            blank_video_streak = 0;
+        }
+
         bool need_ui_capture = this->ui_capture_running
             && (!this->ui_fallback
                 || video_frame.pixel_format == PIXFMT_INVALID
-                || (video_frame.pixel_format == PIXFMT_YUV420_SEMI_PLANAR && nv12_frame_is_blank(&video_frame)));
+                || blank_video_streak >= UI_FALLBACK_BLANK_FRAMES);
 
         if (need_ui_capture) {
             if ((ret = ui_capture->acquire_frame(ui_capture->state, &ui_frame)) != 0) {
@@ -304,8 +329,12 @@ void* unicapture_run(void* data)
 
         bool got_frame = true;
 
-        // Blend frames and prepare for sending
-        if (video_frame_converted.pixel_format != PIXFMT_INVALID && ui_frame_converted.pixel_format != PIXFMT_INVALID) {
+        // Blend frames and prepare for sending (require matching dimensions for safe plane blending).
+        bool can_blend = (video_frame_converted.pixel_format != PIXFMT_INVALID
+            && ui_frame_converted.pixel_format != PIXFMT_INVALID
+            && video_frame_converted.width == ui_frame_converted.width
+            && video_frame_converted.height == ui_frame_converted.height);
+        if (can_blend) {
             const int width = video_frame_converted.width;
             const int height = video_frame_converted.height;
 
@@ -382,16 +411,17 @@ void* unicapture_run(void* data)
                     got_frame = false;
                 }
             }
+        } else if (video_frame_converted.pixel_format != PIXFMT_INVALID
+            && (!video_blank || ui_frame_converted.pixel_format == PIXFMT_INVALID)) {
+            if (video_frame_converted.pixel_format == target_format) {
+                borrow_frame(&final_frame, &video_frame_converted);
+            } else if (converter_run(&final_converter, &video_frame_converted, &final_frame, target_format) != 0) {
+                got_frame = false;
+            }
         } else if (ui_frame_converted.pixel_format != PIXFMT_INVALID) {
             if (ui_frame_converted.pixel_format == target_format) {
                 borrow_frame(&final_frame, &ui_frame_converted);
             } else if (converter_run(&final_converter, &ui_frame_converted, &final_frame, target_format) != 0) {
-                got_frame = false;
-            }
-        } else if (video_frame_converted.pixel_format != PIXFMT_INVALID) {
-            if (video_frame_converted.pixel_format == target_format) {
-                borrow_frame(&final_frame, &video_frame_converted);
-            } else if (converter_run(&final_converter, &video_frame_converted, &final_frame, target_format) != 0) {
                 got_frame = false;
             }
         } else {
@@ -498,12 +528,21 @@ void unicapture_init(unicapture_state_t* this)
 {
     memset(this, 0, sizeof(unicapture_state_t));
     this->vsync = true;
+    pthread_mutex_init(&this->vsync_lock, NULL);
+    pthread_cond_init(&this->vsync_cond, NULL);
+    this->vsync_sync_initialized = true;
 }
 
 int unicapture_start(unicapture_state_t* this)
 {
     if (this->running) {
         return 1;
+    }
+
+    if (!this->vsync_sync_initialized) {
+        pthread_mutex_init(&this->vsync_lock, NULL);
+        pthread_cond_init(&this->vsync_cond, NULL);
+        this->vsync_sync_initialized = true;
     }
 
     this->running = true;
@@ -519,6 +558,12 @@ int unicapture_stop(unicapture_state_t* this)
     }
 
     this->running = false;
+    this->vsync_thread_running = false;
+    if (this->vsync_sync_initialized) {
+        pthread_mutex_lock(&this->vsync_lock);
+        pthread_cond_broadcast(&this->vsync_cond);
+        pthread_mutex_unlock(&this->vsync_lock);
+    }
     pthread_join(this->main_thread, NULL);
 
     return 0;

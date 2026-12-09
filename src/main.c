@@ -193,8 +193,16 @@ int main(int argc, char* argv[])
         return 0;
     }
 
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        WARN("Ignoring SIGPIPE failed: %s", strerror(errno));
+    }
+
     if (signal(SIGINT, int_handler) == SIG_ERR) {
         WARN("Setting SIGINT handler failed: %s", strerror(errno));
+    }
+
+    if (signal(SIGTERM, int_handler) == SIG_ERR) {
+        WARN("Setting SIGTERM handler failed: %s", strerror(errno));
     }
 
     loop = g_main_loop_new(NULL, false);

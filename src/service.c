@@ -24,6 +24,89 @@ extern bool LSRegisterPubPriv(const char* name, LSHandle** sh,
     bool public_bus,
     LSError* lserror) __attribute__((weak));
 
+static char* service_rpc_host(const service_t* service)
+{
+    return service->settings->unix_socket ? "127.0.0.1" : service->settings->address;
+}
+
+static void service_sync_hyperhdr_state(service_t* service, bool force)
+{
+    if (!service || !service->settings || !service->rpc_sync_lock_initialized) {
+        return;
+    }
+
+    char* rpc_host = service_rpc_host(service);
+
+    bool do_hdr = false;
+    int hdr_val = 0;
+    bool do_game = false;
+    int game_val = 0;
+    bool do_scale = false;
+    int scale_val = 0;
+
+    pthread_mutex_lock(&service->rpc_call_lock);
+
+    pthread_mutex_lock(&service->rpc_sync_lock);
+    if (force) {
+        service->applied_hdr = -1;
+        service->applied_game_mode = -1;
+        service->applied_scale_pct = -1;
+    }
+
+    if (!service->settings->no_hdr && service->has_desired_hdr && service->desired_hdr != service->applied_hdr) {
+        do_hdr = true;
+        hdr_val = service->desired_hdr;
+    }
+    if (service->has_desired_game_mode
+        && ((service->applied_game_mode == -1 && service->desired_game_mode == 1)
+            || (service->applied_game_mode != -1 && service->desired_game_mode != service->applied_game_mode))) {
+        do_game = true;
+        game_val = service->desired_game_mode;
+    }
+    if (service->settings->brightness_sync && service->has_desired_scale_pct
+        && service->desired_scale_pct != service->applied_scale_pct) {
+        do_scale = true;
+        scale_val = service->desired_scale_pct;
+    }
+    pthread_mutex_unlock(&service->rpc_sync_lock);
+
+    if (do_hdr) {
+        int ret = set_hdr_state(rpc_host, RPC_PORT, (DynamicRange)hdr_val);
+        if (ret == 0) {
+            pthread_mutex_lock(&service->rpc_sync_lock);
+            service->applied_hdr = hdr_val;
+            pthread_mutex_unlock(&service->rpc_sync_lock);
+        } else {
+            WARN("service_sync_hyperhdr_state: set_hdr_state(%d) failed, ret: %d", hdr_val, ret);
+        }
+    }
+
+    if (do_game) {
+        int ret = set_smoothing_time(rpc_host, RPC_PORT, game_val ? 30 : 0);
+        if (ret == 0) {
+            pthread_mutex_lock(&service->rpc_sync_lock);
+            service->applied_game_mode = game_val;
+            pthread_mutex_unlock(&service->rpc_sync_lock);
+        } else {
+            WARN("service_sync_hyperhdr_state: set_smoothing_time(%d) failed, ret: %d", game_val ? 30 : 0, ret);
+        }
+    }
+
+    if (do_scale) {
+        double scale = scale_val / 100.0;
+        int ret = set_brightness_scale(rpc_host, RPC_PORT, scale);
+        if (ret == 0) {
+            pthread_mutex_lock(&service->rpc_sync_lock);
+            service->applied_scale_pct = scale_val;
+            pthread_mutex_unlock(&service->rpc_sync_lock);
+        } else {
+            WARN("service_sync_hyperhdr_state: set_brightness_scale(%.2f) failed, ret: %d", scale, ret);
+        }
+    }
+
+    pthread_mutex_unlock(&service->rpc_call_lock);
+}
+
 void* connection_loop(void* data)
 {
     service_t* service = (service_t*)data;
@@ -37,6 +120,7 @@ void* connection_loop(void* data)
         } else {
             INFO("hyperion-client connected!");
             service->connected = true;
+            service_sync_hyperhdr_state(service, true);
             while (service->connection_loop_running) {
                 if (hyperion_read() < 0) {
                     ERR("Error! Connection timeout.");
@@ -82,6 +166,15 @@ int service_feed_nv12_frame(void* data __attribute__((unused)), int width, int h
 int service_init(service_t* service, settings_t* settings)
 {
     service->settings = settings;
+
+    if (!service->rpc_sync_lock_initialized) {
+        pthread_mutex_init(&service->rpc_sync_lock, NULL);
+        pthread_mutex_init(&service->rpc_call_lock, NULL);
+        service->rpc_sync_lock_initialized = true;
+        service->applied_hdr = -1;
+        service->applied_game_mode = -1;
+        service->applied_scale_pct = -1;
+    }
 
     unicapture_init(&service->unicapture);
     service->unicapture.vsync = settings->vsync;
@@ -211,6 +304,7 @@ int service_stop(service_t* service)
     }
 
     service->connection_loop_running = false;
+    hyperion_shutdown();
     unicapture_stop(&service->unicapture);
     pthread_join(service->connection_thread, NULL);
     service->running = false;
@@ -430,39 +524,47 @@ static bool videooutput_callback(LSHandle* sh __attribute__((unused)), LSMessage
     // Parsing failed
     if (jis_null(parsed)) {
         j_release(&parsed);
-        return false; // was true; why?
+        return true;
     }
 
     // Get to the information we want (hdrType)
     jvalue_ref video_ref = jobject_get(parsed, j_cstr_to_buffer("video"));
     if (jis_null(video_ref) || !jis_valid(video_ref)) {
         j_release(&parsed);
-        return false;
+        return true;
     }
     jvalue_ref video_0_ref = jarray_get(video_ref, 0); // should always be index 0 = main screen ?!
     if (jis_null(video_0_ref) || !jis_valid(video_0_ref)) {
         j_release(&parsed);
-        return false;
+        return true;
     }
     jvalue_ref video_info_ref = jobject_get(video_0_ref, j_cstr_to_buffer("videoInfo"));
     if (jis_null(video_info_ref) || !jis_valid(video_info_ref)) {
         j_release(&parsed);
-        return false;
+        return true;
     }
     jvalue_ref hdr_type_ref = jobject_get(video_info_ref, j_cstr_to_buffer("hdrType"));
     if (jis_null(hdr_type_ref) || !jis_valid(hdr_type_ref) || !jis_string(hdr_type_ref)) {
         j_release(&parsed);
-        return false;
+        return true;
     }
 
     raw_buffer hdr_type_buf = jstring_get(hdr_type_ref);
     const char* hdr_type_str = hdr_type_buf.m_str;
-    INFO("videooutput_callback: hdrType: %s", hdr_type_str);
-
     DynamicRange range = get_dynamic_range(hdr_type_str);
-    int ret = set_hdr_state(service->settings->unix_socket ? "127.0.0.1" : service->settings->address, RPC_PORT, range);
-    if (ret != 0) {
-        ERR("videooutput_callback: set_hdr_state failed, ret: %d", ret);
+
+    bool changed = false;
+    pthread_mutex_lock(&service->rpc_sync_lock);
+    if (!service->has_desired_hdr || service->desired_hdr != (int)range || service->applied_hdr != (int)range) {
+        service->has_desired_hdr = true;
+        service->desired_hdr = (int)range;
+        changed = true;
+    }
+    pthread_mutex_unlock(&service->rpc_sync_lock);
+
+    if (changed) {
+        INFO("videooutput_callback: hdrType: %s", hdr_type_str);
+        service_sync_hyperhdr_state(service, false);
     }
 
     jstring_free_buffer(hdr_type_buf);
@@ -532,8 +634,6 @@ static int oled_backlight_to_scale_pct(int backlight, bool screen_off)
 
 static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg, void* data)
 {
-    static int last_game_mode = -1;
-    static int last_scale_pct = -1;
     JSchemaInfo schema;
     jvalue_ref parsed;
     service_t* service = (service_t*)data;
@@ -546,10 +646,8 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
     // Parsing failed
     if (jis_null(parsed)) {
         j_release(&parsed);
-        return false; // was true; why?
+        return true;
     }
-
-    char* rpc_host = service->settings->unix_socket ? "127.0.0.1" : service->settings->address;
 
     // Switch HyperHDR smoothing between low-latency Game mode (30ms) and saved profile (0 = restore)
     jvalue_ref settings_ref = jobject_get(parsed, j_cstr_to_buffer("settings"));
@@ -558,14 +656,17 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
         if (!jis_null(mode_ref) && jis_valid(mode_ref) && jis_string(mode_ref)) {
             raw_buffer mode_buf = jstring_get(mode_ref);
             int is_game = is_game_picture_mode(mode_buf.m_str) ? 1 : 0;
-            if ((last_game_mode == -1 && is_game == 1) || (last_game_mode != -1 && is_game != last_game_mode)) {
-                INFO("picture_callback: pictureMode=%s -> %s smoothing", mode_buf.m_str, is_game ? "game (30ms)" : "default");
-                int sret = set_smoothing_time(rpc_host, RPC_PORT, is_game ? 30 : 0);
-                if (sret != 0) {
-                    WARN("picture_callback: set_smoothing_time failed, ret: %d", sret);
-                }
+            bool mode_changed = false;
+            pthread_mutex_lock(&service->rpc_sync_lock);
+            if (!service->has_desired_game_mode || service->desired_game_mode != is_game) {
+                service->has_desired_game_mode = true;
+                service->desired_game_mode = is_game;
+                mode_changed = true;
             }
-            last_game_mode = is_game;
+            pthread_mutex_unlock(&service->rpc_sync_lock);
+            if (mode_changed) {
+                INFO("picture_callback: pictureMode=%s -> %s smoothing", mode_buf.m_str, is_game ? "game (30ms)" : "default");
+            }
             jstring_free_buffer(mode_buf);
         }
 
@@ -584,48 +685,46 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
 
             if (screen_off || has_bl) {
                 int target_pct = oled_backlight_to_scale_pct(backlight, screen_off);
-                if (target_pct != last_scale_pct) {
-                    double scale = target_pct / 100.0;
-                    INFO("picture_callback: backlight=%d screen_off=%d -> scaleOutput=%.2f", backlight, screen_off ? 1 : 0, scale);
-                    int bret = set_brightness_scale(rpc_host, RPC_PORT, scale);
-                    if (bret == 0) {
-                        last_scale_pct = target_pct;
-                    } else {
-                        WARN("picture_callback: set_brightness_scale failed, ret: %d", bret);
-                    }
+                bool scale_changed = false;
+                pthread_mutex_lock(&service->rpc_sync_lock);
+                if (!service->has_desired_scale_pct || service->desired_scale_pct != target_pct) {
+                    service->has_desired_scale_pct = true;
+                    service->desired_scale_pct = target_pct;
+                    scale_changed = true;
+                }
+                pthread_mutex_unlock(&service->rpc_sync_lock);
+                if (scale_changed) {
+                    INFO("picture_callback: backlight=%d screen_off=%d -> scaleOutput=%.2f", backlight, screen_off ? 1 : 0, target_pct / 100.0);
                 }
             }
         }
     }
 
-    if (service->settings->no_hdr) {
-        j_release(&parsed);
-        return true;
+    if (!service->settings->no_hdr) {
+        jvalue_ref dimension_ref = jobject_get(parsed, j_cstr_to_buffer("dimension"));
+        if (!jis_null(dimension_ref) && jis_valid(dimension_ref)) {
+            jvalue_ref dynamic_range_ref = jobject_get(dimension_ref, j_cstr_to_buffer("dynamicRange"));
+            if (!jis_null(dynamic_range_ref) && jis_valid(dynamic_range_ref) && jis_string(dynamic_range_ref)) {
+                raw_buffer dynamic_range_buf = jstring_get(dynamic_range_ref);
+                const char* dynamic_range_str = dynamic_range_buf.m_str;
+                DynamicRange range = get_dynamic_range(dynamic_range_str);
+                bool hdr_changed = false;
+                pthread_mutex_lock(&service->rpc_sync_lock);
+                if (!service->has_desired_hdr || service->desired_hdr != (int)range) {
+                    service->has_desired_hdr = true;
+                    service->desired_hdr = (int)range;
+                    hdr_changed = true;
+                }
+                pthread_mutex_unlock(&service->rpc_sync_lock);
+                if (hdr_changed) {
+                    INFO("picture_callback: dynamicRange: %s", dynamic_range_str);
+                }
+                jstring_free_buffer(dynamic_range_buf);
+            }
+        }
     }
 
-    // Get to the information we want (dynamicRange)
-    jvalue_ref dimension_ref = jobject_get(parsed, j_cstr_to_buffer("dimension"));
-    if (jis_null(dimension_ref) || !jis_valid(dimension_ref)) {
-        j_release(&parsed);
-        return false;
-    }
-    jvalue_ref dynamic_range_ref = jobject_get(dimension_ref, j_cstr_to_buffer("dynamicRange"));
-    if (jis_null(dynamic_range_ref) || !jis_valid(dynamic_range_ref) || !jis_string(dynamic_range_ref)) {
-        j_release(&parsed);
-        return false;
-    }
-
-    raw_buffer dynamic_range_buf = jstring_get(dynamic_range_ref);
-    const char* dynamic_range_str = dynamic_range_buf.m_str;
-    INFO("picture_callback: dynamicRange: %s", dynamic_range_str);
-
-    DynamicRange range = get_dynamic_range(dynamic_range_str);
-    int ret = set_hdr_state(rpc_host, RPC_PORT, range);
-    if (ret != 0) {
-        ERR("videooutput_callback: set_hdr_state failed, ret: %d", ret);
-    }
-
-    jstring_free_buffer(dynamic_range_buf);
+    service_sync_hyperhdr_state(service, false);
     j_release(&parsed);
 
     return true;
@@ -655,21 +754,23 @@ int service_register(service_t* service, GMainLoop* loop)
         return -1;
     }
 
-    LSRegisterCategory(handle, "/", methods, NULL, NULL, &lserror);
-    LSCategorySetData(handle, "/", service, &lserror);
+    if (registered) {
+        LSRegisterCategory(handle, "/", methods, NULL, NULL, &lserror);
+        LSCategorySetData(handle, "/", service, &lserror);
 
-    LSGmainAttach(handle, loop, &lserror);
+        LSGmainAttach(handle, loop, &lserror);
 
-    if (!LSCall(handle, "luna://com.webos.service.tvpower/power/getPowerState", "{\"subscribe\":true}", power_callback, (void*)service, NULL, &lserror)) {
-        WARN("Power state monitoring call failed: %s", lserror.message);
-    }
+        if (!LSCall(handle, "luna://com.webos.service.tvpower/power/getPowerState", "{\"subscribe\":true}", power_callback, (void*)service, NULL, &lserror)) {
+            WARN("Power state monitoring call failed: %s", lserror.message);
+        }
 
-    if (!LSCall(handle, "luna://com.webos.service.videooutput/getStatus", "{\"subscribe\":true}", videooutput_callback, (void*)service, NULL, &lserror)) {
-        WARN("videooutput/getStatus call failed: %s", lserror.message);
-    }
+        if (!LSCall(handle, "luna://com.webos.service.videooutput/getStatus", "{\"subscribe\":true}", videooutput_callback, (void*)service, NULL, &lserror)) {
+            WARN("videooutput/getStatus call failed: %s", lserror.message);
+        }
 
-    if (!LSCall(handle, "luna://com.webos.settingsservice/getSystemSettings", "{\"category\":\"picture\",\"subscribe\":true}", picture_callback, (void*)service, NULL, &lserror)) {
-        WARN("settingsservice/getSystemSettings call failed: %s", lserror.message);
+        if (!LSCall(handle, "luna://com.webos.settingsservice/getSystemSettings", "{\"category\":\"picture\",\"subscribe\":true}", picture_callback, (void*)service, NULL, &lserror)) {
+            WARN("settingsservice/getSystemSettings call failed: %s", lserror.message);
+        }
     }
 
     if (registeredLegacy) {
@@ -677,16 +778,19 @@ int service_register(service_t* service, GMainLoop* loop)
         LSCategorySetData(handlelegacy, "/", service, &lserror);
         LSGmainAttach(handlelegacy, loop, &lserror);
 
-        if (!LSCall(handlelegacy, "luna://com.webos.service.tvpower/power/getPowerState", "{\"subscribe\":true}", power_callback, (void*)service, NULL, &lserror)) {
-            WARN("Power state monitoring call failed: %s", lserror.message);
-        }
+        // Subscribe on legacy bus only if modern LSRegister did not already subscribe.
+        if (!registered) {
+            if (!LSCall(handlelegacy, "luna://com.webos.service.tvpower/power/getPowerState", "{\"subscribe\":true}", power_callback, (void*)service, NULL, &lserror)) {
+                WARN("Power state monitoring call failed: %s", lserror.message);
+            }
 
-        if (!LSCall(handlelegacy, "luna://com.webos.service.videooutput/getStatus", "{\"subscribe\":true}", videooutput_callback, (void*)service, NULL, &lserror)) {
-            WARN("videooutput/getStatus call failed: %s", lserror.message);
-        }
+            if (!LSCall(handlelegacy, "luna://com.webos.service.videooutput/getStatus", "{\"subscribe\":true}", videooutput_callback, (void*)service, NULL, &lserror)) {
+                WARN("videooutput/getStatus call failed: %s", lserror.message);
+            }
 
-        if (!LSCall(handlelegacy, "luna://com.webos.settingsservice/getSystemSettings", "{\"category\":\"picture\",\"subscribe\":true}", picture_callback, (void*)service, NULL, &lserror)) {
-            WARN("settingsservice/getSystemSettings call failed: %s", lserror.message);
+            if (!LSCall(handlelegacy, "luna://com.webos.settingsservice/getSystemSettings", "{\"category\":\"picture\",\"subscribe\":true}", picture_callback, (void*)service, NULL, &lserror)) {
+                WARN("settingsservice/getSystemSettings call failed: %s", lserror.message);
+            }
         }
     }
 

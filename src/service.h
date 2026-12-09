@@ -25,6 +25,19 @@ typedef struct {
     pthread_t connection_thread;
     bool connection_loop_running;
 
+    pthread_mutex_t rpc_sync_lock;
+    pthread_mutex_t rpc_call_lock;
+    bool rpc_sync_lock_initialized;
+    bool has_desired_hdr;
+    int desired_hdr;
+    int applied_hdr;
+    bool has_desired_game_mode;
+    int desired_game_mode;
+    int applied_game_mode;
+    bool has_desired_scale_pct;
+    int desired_scale_pct;
+    int applied_scale_pct;
+
     GMainLoop* loop;
 } service_t;
 
