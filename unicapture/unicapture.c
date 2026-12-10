@@ -278,11 +278,22 @@ void* unicapture_run(void* data)
             }
         }
 
-        bool video_blank = (video_frame.pixel_format == PIXFMT_INVALID)
-            || (video_frame.pixel_format == PIXFMT_YUV420_SEMI_PLANAR && nv12_frame_is_blank(&video_frame));
+        bool video_blank_known = false;
+        bool video_blank = (video_frame.pixel_format == PIXFMT_INVALID);
         if (video_blank) {
-            if (blank_video_streak < UI_FALLBACK_BLANK_FRAMES) {
-                blank_video_streak++;
+            video_blank_known = true;
+        } else if (this->ui_capture_running && this->ui_fallback) {
+            video_blank = (video_frame.pixel_format == PIXFMT_YUV420_SEMI_PLANAR && nv12_frame_is_blank(&video_frame));
+            video_blank_known = true;
+        }
+
+        if (this->ui_fallback) {
+            if (video_blank) {
+                if (blank_video_streak < UI_FALLBACK_BLANK_FRAMES) {
+                    blank_video_streak++;
+                }
+            } else {
+                blank_video_streak = 0;
             }
         } else {
             blank_video_streak = 0;
@@ -412,7 +423,8 @@ void* unicapture_run(void* data)
                 }
             }
         } else if (video_frame_converted.pixel_format != PIXFMT_INVALID
-            && (!video_blank || ui_frame_converted.pixel_format == PIXFMT_INVALID)) {
+            && (ui_frame_converted.pixel_format == PIXFMT_INVALID
+                || !(video_blank_known ? video_blank : (video_frame.pixel_format == PIXFMT_YUV420_SEMI_PLANAR && nv12_frame_is_blank(&video_frame))))) {
             if (video_frame_converted.pixel_format == target_format) {
                 borrow_frame(&final_frame, &video_frame_converted);
             } else if (converter_run(&final_converter, &video_frame_converted, &final_frame, target_format) != 0) {

@@ -177,6 +177,18 @@ int hyperion_destroy(void)
     return 0;
 }
 
+void hyperion_cleanup(void)
+{
+    hyperion_destroy();
+    if (_frame_builder_initialized) {
+        flatcc_builder_clear(&_frame_builder);
+        _frame_builder_initialized = false;
+    }
+    free(_tx_buf);
+    _tx_buf = NULL;
+    _tx_cap = 0;
+}
+
 int hyperion_set_image(const unsigned char* image, int width, int height)
 {
     if (__atomic_load_n(&sockfd, __ATOMIC_ACQUIRE) < 0 || !__atomic_load_n(&_connected, __ATOMIC_ACQUIRE))

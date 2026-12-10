@@ -27,6 +27,7 @@ int capture_init(cap_backend_config_t* config, void** state_p)
     INFO("Graphical capture enabled. Begin init..");
     if (getuid() != 0) {
         ERR("Init for graphical capture not possible. Not running as root!");
+        free(this);
         ret = -1;
         return ret;
     }

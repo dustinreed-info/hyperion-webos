@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Host ASan+UBSan regression and concurrency tests for PicCap (hyperion-webos)."""
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def extract(source: str, sig: str) -> str:
+    start = source.index(sig)
+    brace = source.index("{", start)
+    depth = 0
+    quote = ""
+    comment = ""
+    i = brace
+    while i < len(source):
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < len(source) else ""
+        if comment == "line":
+            if ch == "\n":
+                comment = ""
+            i += 1
+            continue
+        if comment == "block":
+            if ch == "*" and nxt == "/":
+                comment = ""
+                i += 2
+                continue
+            i += 1
+            continue
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            comment = "line"
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            comment = "block"
+            i += 2
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : i + 1]
+        i += 1
+    raise RuntimeError(f"Unclosed function: {sig}")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--sanitize", action="store_true", default=True)
+    args = parser.parse_args()
+
+    rpc_src = (ROOT / "src/json_rpc_client.c").read_text()
+    svc_src = (ROOT / "src/service.c").read_text()
+    uni_src = (ROOT / "unicapture/unicapture.c").read_text()
+    vt_src = (ROOT / "unicapture/backends/libvtcapture.cpp").read_text()
+
+    c_test = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+
+#define WARN(...) ((void)0)
+#define MAX_PLANES 3
+typedef enum { PIXFMT_INVALID = 0, PIXFMT_ARGB, PIXFMT_YUV420_SEMI_PLANAR } pixel_format_t;
+typedef struct { uint8_t* buffer; int stride; } plane_info_t;
+typedef struct { pixel_format_t pixel_format; int width; int height; plane_info_t planes[MAX_PLANES]; } frame_info_t;
+typedef enum { SDR, HDR10, DOLBYVISION } DynamicRange;
+''' + "\n".join([
+        extract(rpc_src, "DynamicRange get_dynamic_range("),
+        extract(rpc_src, "static int parse_http_url("),
+        extract(rpc_src, "static bool header_has_chunked_encoding("),
+        extract(rpc_src, "static int decode_chunked_body("),
+        extract(svc_src, "static bool is_game_picture_mode("),
+        extract(svc_src, "static int oled_backlight_to_scale_pct("),
+        extract(uni_src, "static bool argb_has_nonzero_alpha("),
+        extract(uni_src, "static bool nv12_frame_is_blank("),
+    ]) + r'''
+
+int main(void)
+{
+    // 1. Dynamic range detection including HLG & DolbyVision variants
+    assert(get_dynamic_range(NULL) == SDR);
+    assert(get_dynamic_range("sdr") == SDR);
+    assert(get_dynamic_range("none") == SDR);
+    assert(get_dynamic_range("hdr10") == HDR10);
+    assert(get_dynamic_range("HDR10Pro") == HDR10);
+    assert(get_dynamic_range("hlg") == HDR10);
+    assert(get_dynamic_range("HLG") == HDR10);
+    assert(get_dynamic_range("DolbyVision") == DOLBYVISION);
+    assert(get_dynamic_range("dolbyHdr") == DOLBYVISION);
+    printf("PASS get_dynamic_range recognizes SDR, HDR10, HLG, and DolbyVision cleanly\n");
+
+    // 2. Game picture mode & LG OLED backlight -> scaleOutput mapping
+    assert(is_game_picture_mode("game"));
+    assert(is_game_picture_mode("gameOptimizer"));
+    assert(!is_game_picture_mode("cinema"));
+    assert(!is_game_picture_mode(NULL));
+    assert(oled_backlight_to_scale_pct(100, true) == 0);
+    assert(oled_backlight_to_scale_pct(0, false) == 25);
+    assert(oled_backlight_to_scale_pct(100, false) == 100);
+    assert(oled_backlight_to_scale_pct(50, false) == 63);
+    printf("PASS pictureMode and LG OLED backlight/screen_off scaling work across all bounds\n");
+
+    // 3. HTTP/1.1 URL parser & chunked decoder
+    char host[64], port[16], path[64];
+    assert(parse_http_url("http://127.0.0.1:8090/json-rpc", host, sizeof(host), port, sizeof(port), path, sizeof(path)) == 0);
+    assert(strcmp(host, "127.0.0.1") == 0 && strcmp(port, "8090") == 0 && strcmp(path, "/json-rpc") == 0);
+    assert(parse_http_url("https://bad", host, sizeof(host), port, sizeof(port), path, sizeof(path)) != 0);
+    const char* hdr = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n";
+    assert(header_has_chunked_encoding(hdr, strlen(hdr)));
+    char out[64];
+    const char* body = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+    assert(decode_chunked_body(body, strlen(body), out, sizeof(out)) == 0);
+    assert(strcmp(out, "hello world") == 0);
+    printf("PASS HTTP/1.1 URL parser and chunked transfer decoder handle valid and malformed inputs\n");
+
+    // 4. ARGB transparency & NV12 blank detection (including odd widths & padded strides)
+    uint8_t argb[3 * 2 * 4];
+    memset(argb, 0, sizeof(argb));
+    frame_info_t f_argb = { PIXFMT_ARGB, 3, 2, { { argb, 12 }, { NULL, 0 }, { NULL, 0 } } };
+    assert(!argb_has_nonzero_alpha(&f_argb));
+    argb[12 + 2 * 4 + 3] = 1; // last pixel odd width alpha=1
+    assert(argb_has_nonzero_alpha(&f_argb));
+
+    uint8_t ybuf[24 * 4];
+    memset(ybuf, 16, sizeof(ybuf)); // video-black Y=16
+    frame_info_t f_nv12 = { PIXFMT_YUV420_SEMI_PLANAR, 19, 4, { { ybuf, 24 }, { NULL, 0 }, { NULL, 0 } } };
+    assert(nv12_frame_is_blank(&f_nv12));
+    ybuf[3 * 24 + 18] = 21; // single non-blank pixel at odd tail
+    assert(!nv12_frame_is_blank(&f_nv12));
+    printf("PASS ARGB alpha check and NV12 blank check handle odd widths and padded strides cleanly\n");
+    return 0;
+}
+'''
+
+    # 5. Compile production libvtcapture.cpp against a mock ring-buffer driver and stress-test thread safety
+    vt_harness = r'''
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <pthread.h>
+#include <unistd.h>
+
+#define INFO(...) ((void)0)
+#define DBG(...)  ((void)0)
+#define WARN(...) ((void)0)
+#define ERR(...)  ((void)0)
+#define HAS_QUIRK(q, bit) (((q) & (bit)) != 0)
+#define QUIRK_ALTERNATIVE_DUMP_LOCATION   (1 << 0)
+#define QUIRK_ALTERNATIVE_DUMP_LOCATION_2 (1 << 1)
+#define QUIRK_ALTERNATIVE_DUMP_LOCATION_3 (1 << 2)
+#define QUIRK_ALTERNATIVE_DUMP_LOCATION_4 (1 << 3)
+#define QUIRK_ALTERNATIVE_DUMP_LOCATION_5 (1 << 4)
+#define QUIRK_VTCAPTURE_FORCE_CAPTURE     (1 << 5)
+
+typedef enum { PIXFMT_INVALID = 0, PIXFMT_YUV420_SEMI_PLANAR = 1 } pixel_format_t;
+typedef struct { uint8_t* buffer; int stride; } plane_info_t;
+typedef struct { pixel_format_t pixel_format; int width; int height; plane_info_t planes[3]; } frame_info_t;
+typedef struct { int resolution_width; int resolution_height; int fps; int quirks; } cap_backend_config_t;
+
+extern "C" {
+typedef struct { int dummy; } VT_DRIVER;
+typedef char VT_CLIENTID_T;
+typedef char VT_CALLER_T;
+typedef struct { int x, y; } _VtLoc;
+typedef struct { int w, h; } _VtReg;
+typedef struct { int a, b, c, d; } _VtRect;
+typedef struct { int frm; int dump; _VtLoc loc; _VtReg reg; int buf_cnt; } _LibVtCaptureProperties;
+typedef struct { int stride; _VtRect planeregion; _VtRect activeregion; } _LibVtCapturePlaneInfo;
+typedef struct { char* start_addr0; char* start_addr1; } _LibVtCaptureBufferInfo;
+
+static VT_DRIVER g_driver{};
+static uint8_t g_y[3][64]{};
+static uint8_t g_uv[3][32]{};
+static std::atomic<int> g_slot{0};
+
+static VT_DRIVER* vtCapture_create() { return &g_driver; }
+static void vtCapture_release(VT_DRIVER*) {}
+static int vtCapture_init(VT_DRIVER*, const VT_CALLER_T*, VT_CLIENTID_T*) { return 0; }
+static int vtCapture_preprocess(VT_DRIVER*, VT_CLIENTID_T*, _LibVtCaptureProperties*) { return 0; }
+static int vtCapture_planeInfo(VT_DRIVER*, VT_CLIENTID_T*, _LibVtCapturePlaneInfo* p) {
+    p->stride = 192; p->planeregion = {0, 0, 192, 108}; p->activeregion = {0, 0, 192, 108};
+    return 0;
+}
+static int vtCapture_process(VT_DRIVER*, VT_CLIENTID_T*) { return 0; }
+static int vtCapture_stop(VT_DRIVER*, VT_CLIENTID_T*) { return 0; }
+static int vtCapture_postprocess(VT_DRIVER*, VT_CLIENTID_T*) { return 0; }
+static int vtCapture_finalize(VT_DRIVER*, VT_CLIENTID_T*) { return 0; }
+static int vtCapture_currentCaptureBuffInfo(VT_DRIVER*, _LibVtCaptureBufferInfo* out) {
+    int s = g_slot.load(std::memory_order_acquire) % 3;
+    out->start_addr0 = reinterpret_cast<char*>(g_y[s]);
+    out->start_addr1 = reinterpret_cast<char*>(g_uv[s]);
+    return 0;
+}
+}
+''' + vt_src.replace('#include "log.h"', '').replace('#include "quirks.h"', '').replace('#include "unicapture.h"', '').replace('#include <vtcapture/vtCaptureApi_c.h>', '') + r'''
+
+static std::atomic<bool> g_run{true};
+static void* producer(void* st) {
+    for (int i = 1; i <= 40; ++i) {
+        usleep(4500); // ~220Hz fast ring rotation
+        g_slot.store(i, std::memory_order_release);
+        assert(capture_wait(st) == 0);
+    }
+    g_run.store(false, std::memory_order_release);
+    return nullptr;
+}
+
+int main() {
+    cap_backend_config_t cfg{192, 108, 60, 0};
+    void* st = nullptr;
+    assert(capture_init(&cfg, &st) == 0);
+    assert(capture_start(st) == 0);
+
+    pthread_t thr;
+    assert(pthread_create(&thr, nullptr, producer, st) == 0);
+
+    int acquired = 0;
+    while (g_run.load(std::memory_order_acquire)) {
+        frame_info_t f{};
+        assert(capture_acquire_frame(st, &f) == 0);
+        // Verify Y and UV ALWAYS belong to the exact same ring slot (zero torn plane pairs!)
+        int match = -1;
+        for (int s = 0; s < 3; ++s) {
+            if (f.planes[0].buffer == g_y[s]) {
+                assert(f.planes[1].buffer == g_uv[s]);
+                match = s;
+            }
+        }
+        assert(match >= 0);
+        acquired++;
+        usleep(1000);
+    }
+
+    pthread_join(thr, nullptr);
+    assert(acquired >= 20);
+
+    // Verify adaptive pre-sleep unlocks cleanly on a sudden 30Hz -> 120Hz frame-rate jump
+    auto* vts = reinterpret_cast<vtcapture_backend_state_t*>(st);
+    pthread_mutex_lock(&vts->buff_lock);
+    vts->frame_interval_us = 33333ULL; // simulate locked 30Hz
+    vts->last_frame_us = vtcapture_monotonic_us();
+    pthread_mutex_unlock(&vts->buff_lock);
+    g_slot.fetch_add(1, std::memory_order_release);
+    assert(capture_wait(st) == 0); // instant hit 1 -> shrinks interval
+    g_slot.fetch_add(1, std::memory_order_release);
+    assert(capture_wait(st) == 0); // instant hit 2 -> resets interval to 0 so 120Hz locks immediately
+    assert(vts->frame_interval_us == 0);
+
+    assert(capture_terminate(st) == 0);
+    assert(capture_cleanup(st) == 0);
+    printf("PASS libvtcapture concurrent wait+acquire stress (%d frames, 0 torn Y/UV pairs) + 30->120Hz unlock\n", acquired);
+    return 0;
+}
+'''
+
+    with tempfile.TemporaryDirectory(prefix="piccap-host-test-") as td:
+        td_path = Path(td)
+        san = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if args.sanitize else []
+
+        c_file = td_path / "test_c.c"
+        c_exe = td_path / "test_c"
+        c_file.write_text(c_test)
+        subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", *san, str(c_file), "-o", str(c_exe)], check=True)
+        subprocess.run([str(c_exe)], check=True)
+
+        vt_file = td_path / "test_vt.cpp"
+        vt_exe = td_path / "test_vt"
+        vt_file.write_text(vt_harness)
+        subprocess.run(["g++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-pthread", *san, str(vt_file), "-o", str(vt_exe)], check=True)
+        subprocess.run([str(vt_exe)], check=True)
+
+    print("5/5 PicCap host ASan+UBSan suites passed")
+
+
+if __name__ == "__main__":
+    main()

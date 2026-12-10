@@ -1,5 +1,7 @@
 #include "settings.h"
+#include <limits.h>
 #include <stdio.h>
+#include <unistd.h>
 
 void settings_init(settings_t* settings)
 {
@@ -135,12 +137,26 @@ int settings_load_file(settings_t* settings, char* source)
         return -1;
     }
 
-    fseek(f, 0, SEEK_END);
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return -1;
+    }
     long fsize = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (fsize < 0 || fsize > 1024 * 1024 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return -1;
+    }
 
-    char* json = calloc(fsize + 1, 1);
-    fread(json, fsize, 1, f);
+    char* json = calloc((size_t)fsize + 1, 1);
+    if (json == NULL) {
+        fclose(f);
+        return -1;
+    }
+    if (fsize > 0 && fread(json, 1, (size_t)fsize, f) != (size_t)fsize) {
+        free(json);
+        fclose(f);
+        return -1;
+    }
     fclose(f);
 
     jschema_info_init(&schema, jschema_all(), NULL, NULL);
@@ -170,15 +186,33 @@ int settings_save_file(settings_t* settings, char* target)
         return -2;
     }
 
-    FILE* fd = fopen(target, "wb");
+    char tmp_path[PATH_MAX];
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) {
+        j_release(&jobj);
+        return -1;
+    }
+
+    FILE* fd = fopen(tmp_path, "wb");
     if (fd == NULL) {
         j_release(&jobj);
         return -1;
     }
 
-    fputs(jvalue_tostring_simple(jobj), fd);
-    fclose(fd);
+    const char* serialized = jvalue_tostring_simple(jobj);
+    bool write_ok = (serialized != NULL) && (fputs(serialized, fd) != EOF) && (fflush(fd) == 0);
+    if (write_ok) {
+        (void)fsync(fileno(fd));
+    }
+    if (fclose(fd) != 0) {
+        write_ok = false;
+    }
 
     j_release(&jobj);
+
+    if (!write_ok || rename(tmp_path, target) != 0) {
+        unlink(tmp_path);
+        return -1;
+    }
     return 0;
 }

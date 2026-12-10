@@ -268,6 +268,7 @@ void service_destroy_backends(service_t* service)
 int service_destroy(service_t* service)
 {
     service_stop(service);
+    hyperion_cleanup();
     return 0;
 }
 
