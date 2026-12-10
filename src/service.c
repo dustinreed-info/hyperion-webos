@@ -174,6 +174,8 @@ int service_init(service_t* service, settings_t* settings)
         service->applied_hdr = -1;
         service->applied_game_mode = -1;
         service->applied_scale_pct = -1;
+        service->last_backlight = 100;
+        service->screen_off_active = false;
     }
 
     unicapture_init(&service->unicapture);
@@ -672,10 +674,12 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
         }
 
         if (service->settings->brightness_sync) {
+            bool has_es = false;
             bool screen_off = false;
             jvalue_ref es_ref = jobject_get(settings_ref, j_cstr_to_buffer("energySaving"));
             if (!jis_null(es_ref) && jis_valid(es_ref) && jis_string(es_ref)) {
                 raw_buffer es_buf = jstring_get(es_ref);
+                has_es = (es_buf.m_str != NULL);
                 screen_off = (es_buf.m_str && strcmp(es_buf.m_str, "screen_off") == 0);
                 jstring_free_buffer(es_buf);
             }
@@ -684,10 +688,21 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
             bool has_bl = json_get_int_value(jobject_get(settings_ref, j_cstr_to_buffer("backlight")), &backlight)
                 || json_get_int_value(jobject_get(settings_ref, j_cstr_to_buffer("oledLight")), &backlight);
 
-            if (screen_off || has_bl) {
-                int target_pct = oled_backlight_to_scale_pct(backlight, screen_off);
+            if (has_es || has_bl) {
+                int target_pct = 100;
+                int effective_bl = 100;
+                bool effective_off = false;
                 bool scale_changed = false;
                 pthread_mutex_lock(&service->rpc_sync_lock);
+                if (has_bl) {
+                    service->last_backlight = backlight;
+                }
+                if (has_es) {
+                    service->screen_off_active = screen_off;
+                }
+                effective_bl = service->last_backlight;
+                effective_off = service->screen_off_active;
+                target_pct = oled_backlight_to_scale_pct(effective_bl, effective_off);
                 if (!service->has_desired_scale_pct || service->desired_scale_pct != target_pct) {
                     service->has_desired_scale_pct = true;
                     service->desired_scale_pct = target_pct;
@@ -695,7 +710,7 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
                 }
                 pthread_mutex_unlock(&service->rpc_sync_lock);
                 if (scale_changed) {
-                    INFO("picture_callback: backlight=%d screen_off=%d -> scaleOutput=%.2f", backlight, screen_off ? 1 : 0, target_pct / 100.0);
+                    INFO("picture_callback: backlight=%d screen_off=%d -> scaleOutput=%.2f", effective_bl, effective_off ? 1 : 0, target_pct / 100.0);
                 }
             }
         }

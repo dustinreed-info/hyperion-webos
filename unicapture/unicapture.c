@@ -82,11 +82,10 @@ static bool nv12_frame_is_blank(const frame_info_t* frame)
         for (; x + 7 < width; x += 8, p += 8) {
             uint64_t chunk;
             memcpy(&chunk, p, sizeof(chunk));
-            if (chunk & UINT64_C(0xE0E0E0E0E0E0E0E0)) {
-                return false;
-            }
-            if (p[0] > 20 || p[1] > 20 || p[2] > 20 || p[3] > 20
-                || p[4] > 20 || p[5] > 20 || p[6] > 20 || p[7] > 20) {
+            // Exact SWAR check for any byte > 20 in a single 64-bit load (avoids 8 extra uncached DMA reads):
+            // high bits 0xE0 catch >= 32; adding 0x0B to remaining bytes in [0..31] sets bit 0x20 iff byte in [21..31].
+            if ((chunk & UINT64_C(0xE0E0E0E0E0E0E0E0)) != 0
+                || (((chunk + UINT64_C(0x0B0B0B0B0B0B0B0B)) & UINT64_C(0x2020202020202020)) != 0)) {
                 return false;
             }
         }
@@ -169,15 +168,27 @@ void* unicapture_vsync_handler(void* data)
 
     INFO("vsync thread starting...");
 
+    uint64_t next_tick_us = 0;
+
     while (this->vsync_thread_running) {
         if (this->vsync && this->video_capture_running && this->video_capture->wait) {
+            next_tick_us = 0;
             if ((this->video_capture->wait(this->video_capture->state)) == -99) { // stop video capture (will be started again in unicapture_run())
                 INFO("Stopping video capture.");
                 this->video_capture->terminate(this->video_capture->state);
                 this->video_capture_running = false;
             }
         } else {
-            usleep(1000000 / (this->fps == 0 ? 30 : this->fps));
+            uint64_t period_us = 1000000ULL / (uint64_t)(this->fps == 0 ? 30 : this->fps);
+            uint64_t now_us = getticks_us();
+            if (next_tick_us == 0 || now_us > next_tick_us + period_us * 2ULL) {
+                next_tick_us = now_us + period_us;
+            } else {
+                next_tick_us += period_us;
+            }
+            if (next_tick_us > now_us) {
+                usleep((useconds_t)(next_tick_us - now_us));
+            }
         }
         pthread_mutex_lock(&this->vsync_lock);
         this->vsync_pending = true;
@@ -341,10 +352,12 @@ void* unicapture_run(void* data)
         bool got_frame = true;
 
         // Blend frames and prepare for sending (require matching dimensions for safe plane blending).
+        // When ui_fallback is displaying UI over a blank black video plane, skip expensive ARGBExtractAlpha + BlendPlane.
         bool can_blend = (video_frame_converted.pixel_format != PIXFMT_INVALID
             && ui_frame_converted.pixel_format != PIXFMT_INVALID
             && video_frame_converted.width == ui_frame_converted.width
-            && video_frame_converted.height == ui_frame_converted.height);
+            && video_frame_converted.height == ui_frame_converted.height
+            && !(this->ui_fallback && video_blank_known && video_blank));
         if (can_blend) {
             const int width = video_frame_converted.width;
             const int height = video_frame_converted.height;

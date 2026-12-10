@@ -37,6 +37,8 @@ typedef struct {
     bool has_desired_scale_pct;
     int desired_scale_pct;
     int applied_scale_pct;
+    int last_backlight;
+    bool screen_off_active;
 
     GMainLoop* loop;
 } service_t;

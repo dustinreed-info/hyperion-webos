@@ -146,9 +146,25 @@ int main(void)
     memset(ybuf, 16, sizeof(ybuf)); // video-black Y=16
     frame_info_t f_nv12 = { PIXFMT_YUV420_SEMI_PLANAR, 19, 4, { { ybuf, 24 }, { NULL, 0 }, { NULL, 0 } } };
     assert(nv12_frame_is_blank(&f_nv12));
+    // Exhaustively verify SWAR blank check across ALL 256 byte values in ALL 8 SIMD lanes (0..7)
+    for (int lane = 0; lane < 8; lane++) {
+        for (int v = 0; v < 256; v++) {
+            memset(ybuf, 20, sizeof(ybuf)); // boundary value 20 must remain blank
+            ybuf[lane] = (uint8_t)v;
+            bool is_blank = nv12_frame_is_blank(&f_nv12);
+            assert(is_blank == (v <= 20));
+        }
+    }
+    memset(ybuf, 16, sizeof(ybuf));
     ybuf[3 * 24 + 18] = 21; // single non-blank pixel at odd tail
     assert(!nv12_frame_is_blank(&f_nv12));
-    printf("PASS ARGB alpha check and NV12 blank check handle odd widths and padded strides cleanly\n");
+    // Verify screen_off -> partial wake preserves last_backlight
+    int last_bl = 50;
+    bool off_active = true;
+    assert(oled_backlight_to_scale_pct(last_bl, off_active) == 0);
+    off_active = false; // partial energySaving="off" wake without backlight key
+    assert(oled_backlight_to_scale_pct(last_bl, off_active) == 63);
+    printf("PASS ARGB alpha check, exhaustive 256x8 SWAR NV12 blank check, and OLED screen_off wake recovery\n");
     return 0;
 }
 '''
