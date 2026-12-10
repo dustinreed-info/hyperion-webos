@@ -41,11 +41,16 @@ const char* daemon_to_string(AmbientLightingDaemon flavor)
 
 DynamicRange get_dynamic_range(const char* range)
 {
-    if (strcmp(range, "DolbyVision") == 0 || strcmp(range, "dolbyHdr") == 0) {
+    if (!range) {
+        return SDR;
+    }
+    if (strcasecmp(range, "DolbyVision") == 0 || strcasecmp(range, "dolbyHdr") == 0
+        || strstr(range, "dolby") != NULL || strstr(range, "Dolby") != NULL) {
         return DOLBYVISION;
-    } else if (strstr(range, "hdr") != NULL || strstr(range, "HDR") != NULL) {
+    } else if (strstr(range, "hdr") != NULL || strstr(range, "HDR") != NULL
+        || strstr(range, "hlg") != NULL || strstr(range, "HLG") != NULL || strstr(range, "Hlg") != NULL) {
         return HDR10;
-    } else if (strcmp(range, "sdr") == 0 || strcmp(range, "none") == 0) {
+    } else if (strcasecmp(range, "sdr") == 0 || strcasecmp(range, "none") == 0) {
         return SDR;
     } else {
         WARN("get_dynamic_range: Unknown dynamic range: %s", range);

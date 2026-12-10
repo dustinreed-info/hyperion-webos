@@ -4,6 +4,7 @@
 #include <unistd.h> // usleep()
 
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/ioctl.h> //ioctl
 
 #include "log.h"
@@ -28,6 +29,8 @@ typedef struct _vtcapture_backend_state {
     bool buff_valid;
     bool terminate;
     bool quirk_force_capture;
+    pthread_mutex_t buff_lock;
+    bool buff_lock_initialized;
 } vtcapture_backend_state_t;
 
 enum _vtcapture_dump_location {
@@ -86,6 +89,9 @@ int capture_init(cap_backend_config_t* config, void** state_p)
         self->quirk_force_capture = true;
     }
 
+    pthread_mutex_init(&self->buff_lock, NULL);
+    self->buff_lock_initialized = true;
+
     *state_p = self;
 
     return 0;
@@ -106,6 +112,10 @@ int capture_cleanup(void* state)
     vtCapture_postprocess(self->driver, self->client);
     vtCapture_finalize(self->driver, self->client);
     vtCapture_release(self->driver);
+    if (self->buff_lock_initialized) {
+        pthread_mutex_destroy(&self->buff_lock);
+        self->buff_lock_initialized = false;
+    }
     free(self);
 
     return 0;
@@ -183,8 +193,11 @@ int capture_start(void* state)
         plane.stride, plane.planeregion.a, plane.planeregion.b, plane.planeregion.c, plane.planeregion.d,
         plane.activeregion.a, plane.activeregion.b, plane.activeregion.c, plane.activeregion.d);
 
+    pthread_mutex_lock(&self->buff_lock);
     self->terminate = false;
     self->buff_valid = false;
+    self->curr_buff = NULL;
+    pthread_mutex_unlock(&self->buff_lock);
 
     INFO("vtcapture initialization finished.");
 
@@ -215,8 +228,10 @@ int capture_terminate(void* state)
 {
     vtcapture_backend_state_t* self = (vtcapture_backend_state_t*)state;
 
+    pthread_mutex_lock(&self->buff_lock);
     self->terminate = true;
     self->buff_valid = false;
+    pthread_mutex_unlock(&self->buff_lock);
 
     vtCapture_stop(self->driver, self->client);
     vtCapture_postprocess(self->driver, self->client);
@@ -228,24 +243,38 @@ int capture_terminate(void* state)
 int capture_acquire_frame(void* state, frame_info_t* frame)
 {
     vtcapture_backend_state_t* self = (vtcapture_backend_state_t*)state;
-    int ret = 0;
+    _LibVtCaptureBufferInfo local_buff;
+    bool have_buff = false;
 
-    if (!self->buff_valid && (ret = vtCapture_currentCaptureBuffInfo(self->driver, &self->buff)) != 0) {
+    pthread_mutex_lock(&self->buff_lock);
+    if (self->buff_valid) {
+        local_buff = self->buff;
+        self->curr_buff = local_buff.start_addr0;
+        self->buff_valid = false;
+        have_buff = true;
+    }
+    pthread_mutex_unlock(&self->buff_lock);
 
-        ERR("vtCapture_currentCaptureBuffInfo() failed: %d", ret);
-        return -1;
+    if (!have_buff) {
+        int ret = vtCapture_currentCaptureBuffInfo(self->driver, &local_buff);
+        if (ret != 0) {
+            ERR("vtCapture_currentCaptureBuffInfo() failed: %d", ret);
+            return -1;
+        }
+        pthread_mutex_lock(&self->buff_lock);
+        self->buff = local_buff;
+        self->curr_buff = local_buff.start_addr0;
+        self->buff_valid = false;
+        pthread_mutex_unlock(&self->buff_lock);
     }
 
     frame->pixel_format = PIXFMT_YUV420_SEMI_PLANAR; // ToDo: I guess?!
     frame->width = self->width;
     frame->height = self->height;
-    frame->planes[0].buffer = reinterpret_cast<uint8_t*>(self->buff.start_addr0);
+    frame->planes[0].buffer = reinterpret_cast<uint8_t*>(local_buff.start_addr0);
     frame->planes[0].stride = self->stride;
-    frame->planes[1].buffer = reinterpret_cast<uint8_t*>(self->buff.start_addr1);
+    frame->planes[1].buffer = reinterpret_cast<uint8_t*>(local_buff.start_addr1);
     frame->planes[1].stride = self->stride;
-
-    self->curr_buff = self->buff.start_addr0;
-    self->buff_valid = false;
 
     return 0;
 }
@@ -260,10 +289,19 @@ int capture_wait(void* state)
     vtcapture_backend_state_t* self = (vtcapture_backend_state_t*)state;
     uint32_t attempt_count = 0;
     int ret = 0;
+    _LibVtCaptureBufferInfo local_buff;
 
     // wait until buffer address changed
-    while (!self->terminate) {
-        if ((ret = vtCapture_currentCaptureBuffInfo(self->driver, &self->buff)) == 17) {
+    while (true) {
+        pthread_mutex_lock(&self->buff_lock);
+        bool stop = self->terminate;
+        char* prev_buff = self->curr_buff;
+        pthread_mutex_unlock(&self->buff_lock);
+        if (stop) {
+            return 0;
+        }
+
+        if ((ret = vtCapture_currentCaptureBuffInfo(self->driver, &local_buff)) == 17) {
 
             ERR("vtCapture_currentCaptureBuffInfo() failed: %d", ret);
             // Quirk
@@ -296,8 +334,14 @@ int capture_wait(void* state)
             return -1;
         }
 
-        if (self->curr_buff != self->buff.start_addr0)
+        if (prev_buff != local_buff.start_addr0) {
+            pthread_mutex_lock(&self->buff_lock);
+            self->buff = local_buff;
+            self->curr_buff = local_buff.start_addr0;
+            self->buff_valid = true;
+            pthread_mutex_unlock(&self->buff_lock);
             break;
+        }
 
         attempt_count += 1;
         if (attempt_count >= 1000000 / 100) {
@@ -307,9 +351,6 @@ int capture_wait(void* state)
         }
         usleep(1000);
     }
-
-    self->curr_buff = self->buff.start_addr0;
-    self->buff_valid = true;
 
     return 0;
 }
