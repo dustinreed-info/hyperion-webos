@@ -549,6 +549,7 @@ static bool update_dynamic_range(service_t* service, DynamicRange range)
         || service->applied_hdr != (int)range;
     service->has_desired_hdr = true;
     service->desired_hdr = (int)range;
+    __atomic_store_n(&service->unicapture.picture_range, (uint8_t)(range + 1), __ATOMIC_RELAXED);
     pthread_mutex_unlock(&service->rpc_sync_lock);
     return changed;
 }
@@ -699,6 +700,7 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
             if (!service->has_desired_game_mode || service->desired_game_mode != is_game) {
                 service->has_desired_game_mode = true;
                 service->desired_game_mode = is_game;
+                __atomic_store_n(&service->unicapture.picture_game, is_game, __ATOMIC_RELAXED);
                 mode_changed = true;
             }
             pthread_mutex_unlock(&service->rpc_sync_lock);

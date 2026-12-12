@@ -45,6 +45,9 @@ table Image {
   // Zero if unavailable. Capture reads may include repeats.
   capture_buffer_fps_milli:uint;
   capture_repeat_reads:uint;
+  // 0 unknown, 1 SDR, 2 HDR10, 3 Dolby Vision, 4 HLG. Game has priority.
+  capture_range:ubyte;
+  capture_game:bool;
 }
 
 table Clear {

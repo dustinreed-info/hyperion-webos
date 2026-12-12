@@ -36,6 +36,8 @@ int main(void)
     assert(hyperionnet_Request_command_type(receive_request(pair[1])) == hyperionnet_Command_Register);
     _registered = true;
     capture.metrics.source = 1;
+    capture.picture_range = 4;
+    capture.picture_game = 1;
     capture.metrics.session = 37;
     capture.metrics.skipped = 2;
     capture.metrics.last_wait_ms = 67;
@@ -53,6 +55,7 @@ int main(void)
     assert(hyperionnet_Image_capture_peak_age_ms(image) == 940);
     assert(hyperionnet_Image_capture_buffer_fps_milli(image) == 20500);
     assert(hyperionnet_Image_capture_repeat_reads(image) == 120);
+    assert(hyperionnet_Image_capture_range(image) == 4 && hyperionnet_Image_capture_game(image));
     capture.metrics.source = 0;
     assert(!hyperion_set_nv12_image(&capture, data, data, 2, 2, 2, 2));
     image = hyperionnet_Request_command(receive_request(pair[1]));

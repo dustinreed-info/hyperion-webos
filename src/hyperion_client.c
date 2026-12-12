@@ -204,7 +204,7 @@ static int frame_status(void)
 static hyperionnet_Image_ref_t create_image(const unicapture_state_t* capture, hyperionnet_ImageType_union_ref_t image)
 {
     if (!capture->metrics.source)
-        return hyperionnet_Image_create(&_frame_builder, image, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        return hyperionnet_Image_create(&_frame_builder, image, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     return hyperionnet_Image_create(&_frame_builder, image, -1,
         capture->metrics.source, (uint32_t)(capture->metrics.framerate * 1000),
         capture->metrics.restarts, capture->metrics.send_errors, capture->metrics.session,
@@ -212,7 +212,9 @@ static hyperionnet_Image_ref_t create_image(const unicapture_state_t* capture, h
         capture->metrics.gaps, capture->metrics.last_gap_ms,
         capture->metrics.peak_ms, capture->metrics.peak_age_ms,
         (uint32_t)(capture->metrics.buffer_change_fps * 1000),
-        capture->metrics.video_reads - capture->metrics.buffer_changes);
+        capture->metrics.video_reads - capture->metrics.buffer_changes,
+        __atomic_load_n(&capture->picture_range, __ATOMIC_RELAXED),
+        __atomic_load_n(&capture->picture_game, __ATOMIC_RELAXED));
 }
 
 int hyperion_set_image(const unicapture_state_t* capture, const unsigned char* image, int width, int height)

@@ -68,3 +68,11 @@ On a running PicCap service, use `luna-send -n 1 luna://org.webosbrew.piccap.ser
 - The optional Image fields `capture_buffer_fps_milli` and `capture_repeat_reads` carry buffer cadence and same-address reads to HyperHDR. Older readers can ignore both. No buffer address or new pixel data crosses the interface.
 
 Run `bash tests/frame_transport.sh <PicCap-build>` with the generated host tools. On the TV, keep source mode fixed, warm up the stream, and compare buffer changes with the rate of changed JPEGs and the source frame rate. A higher capture request can increase repeat reads alone.
+
+## Input profiles
+
+The optional R10 Image fields carry the current webOS video range and game flag on sampled frames. The four reported values follow SDR (1), HDR10 (2), Dolby Vision (3) and HLG (4). Zero means unavailable. A missing value during a mode switch leaves the last known video range intact. The game flag is independent of video range.
+
+HLG retains the existing HDR lookup table path. The separate identifier allows a different LED mixer profile. Game picture modes keep the existing low-latency smoothing request. On systems that disable HDR detection, use manual calibration profiles when no range is reported. Earlier readers ignore the appended fields.
+
+Run `python3 tests/test_piccap_host.py` for mode recognition and `bash tests/frame_transport.sh <build>` for the sender. The matching HyperHDR repository contains the cross-version RGB and NV12 reader tests.

@@ -55,7 +55,9 @@ DynamicRange get_dynamic_range(const char* range)
         if (strncasecmp(p, "dolby", 5) == 0) {
             return DOLBYVISION;
         }
-        if (strncasecmp(p, "hdr", 3) == 0 || strncasecmp(p, "hlg", 3) == 0) {
+        if (strncasecmp(p, "hlg", 3) == 0) {
+            result = HLG;
+        } else if (result != HLG && strncasecmp(p, "hdr", 3) == 0) {
             result = HDR10;
         }
     }
@@ -468,6 +470,7 @@ int set_hdr_state(char* host, ushort rpc_port, DynamicRange range)
     case SDR:
         lut_filename = LUT_FILENAME_SDR;
         break;
+    case HLG: // Retain the existing capture LUT while reporting HLG separately.
     case HDR10:
         lut_filename = LUT_FILENAME_HDR;
         break;

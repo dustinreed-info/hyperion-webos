@@ -17,6 +17,7 @@ typedef enum _DynamicRange {
     SDR,
     HDR10,
     DOLBYVISION,
+    HLG,
 } DynamicRange;
 
 const char* daemon_to_string(AmbientLightingDaemon flavor);

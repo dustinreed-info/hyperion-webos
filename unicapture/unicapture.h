@@ -105,6 +105,10 @@ typedef struct _unicapture_state {
     unicapture_imagedata_nv12_callback_t callback_nv12;
     void* callback_data;
 
+    // Written by Luna callbacks, sampled on the capture thread.
+    uint8_t picture_range;
+    uint8_t picture_game;
+
     bool dump_frames;
     bool ui_fallback;
 

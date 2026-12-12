@@ -168,11 +168,12 @@ typedef enum { PIXFMT_INVALID = 0, PIXFMT_ARGB, PIXFMT_YUV420_SEMI_PLANAR } pixe
 typedef struct { uint8_t* buffer; int stride; } plane_info_t;
 typedef struct { pixel_format_t pixel_format; int width; int height; plane_info_t planes[MAX_PLANES]; } frame_info_t;
 #include <pthread.h>
-typedef enum { RANGE_UNKNOWN = -1, SDR, HDR10, DOLBYVISION } DynamicRange;
+typedef enum { RANGE_UNKNOWN = -1, SDR, HDR10, DOLBYVISION, HLG } DynamicRange;
 typedef struct {
     pthread_mutex_t rpc_sync_lock;
     bool has_desired_hdr;
     int desired_hdr, applied_hdr;
+    struct { uint8_t picture_range; } unicapture;
 } service_t;
 ''' + "\n".join([
         extract(rpc_src, "DynamicRange get_dynamic_range("),
@@ -193,7 +194,7 @@ int main(void)
     assert(get_dynamic_range("") == RANGE_UNKNOWN);
     assert(get_dynamic_range("noHDR") == SDR);
     assert(get_dynamic_range("Hdr10+") == HDR10);
-    assert(get_dynamic_range("hLg") == HDR10);
+    assert(get_dynamic_range("hLg") == HLG);
     assert(get_dynamic_range("DOLBY_HDR") == DOLBYVISION);
     service_t svc = { .rpc_sync_lock = PTHREAD_MUTEX_INITIALIZER, .applied_hdr = -1 };
     assert(!update_dynamic_range(&svc, get_dynamic_range("unknown")));
@@ -203,6 +204,7 @@ int main(void)
     svc.applied_hdr = DOLBYVISION;
     assert(!update_dynamic_range(&svc, DOLBYVISION));
     assert(!update_dynamic_range(&svc, get_dynamic_range("switching")));
+    assert(svc.unicapture.picture_range == 3);
     assert(svc.desired_hdr == DOLBYVISION);
     assert(update_dynamic_range(&svc, get_dynamic_range("none")));
     assert(svc.desired_hdr == SDR);
@@ -211,8 +213,8 @@ int main(void)
     assert(get_dynamic_range("none") == SDR);
     assert(get_dynamic_range("hdr10") == HDR10);
     assert(get_dynamic_range("HDR10Pro") == HDR10);
-    assert(get_dynamic_range("hlg") == HDR10);
-    assert(get_dynamic_range("HLG") == HDR10);
+    assert(get_dynamic_range("hlg") == HLG);
+    assert(get_dynamic_range("HLG") == HLG);
     assert(get_dynamic_range("DolbyVision") == DOLBYVISION);
     assert(get_dynamic_range("dolbyHdr") == DOLBYVISION);
     printf("PASS get_dynamic_range recognizes SDR, HDR10, HLG, and DolbyVision cleanly\n");
