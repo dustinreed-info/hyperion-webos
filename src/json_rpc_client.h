@@ -13,6 +13,7 @@ typedef enum _AmbientLightingDaemon {
 } AmbientLightingDaemon;
 
 typedef enum _DynamicRange {
+    RANGE_UNKNOWN = -1,
     SDR,
     HDR10,
     DOLBYVISION,

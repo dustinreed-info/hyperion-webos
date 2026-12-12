@@ -41,21 +41,25 @@ const char* daemon_to_string(AmbientLightingDaemon flavor)
 
 DynamicRange get_dynamic_range(const char* range)
 {
-    if (!range) {
+    // webOS can publish a placeholder while switching inputs. Only an explicit
+    // mode should replace the last usable LUT. Dolby HDR takes priority over HDR.
+    if (!range || !*range) {
+        return RANGE_UNKNOWN;
+    }
+    if (strcasecmp(range, "sdr") == 0 || strcasecmp(range, "none") == 0
+        || strcasecmp(range, "nonHDR") == 0 || strcasecmp(range, "noHDR") == 0) {
         return SDR;
     }
-    if (strcasecmp(range, "DolbyVision") == 0 || strcasecmp(range, "dolbyHdr") == 0
-        || strstr(range, "dolby") != NULL || strstr(range, "Dolby") != NULL) {
-        return DOLBYVISION;
-    } else if (strstr(range, "hdr") != NULL || strstr(range, "HDR") != NULL
-        || strstr(range, "hlg") != NULL || strstr(range, "HLG") != NULL || strstr(range, "Hlg") != NULL) {
-        return HDR10;
-    } else if (strcasecmp(range, "sdr") == 0 || strcasecmp(range, "none") == 0) {
-        return SDR;
-    } else {
-        WARN("get_dynamic_range: Unknown dynamic range: %s", range);
-        return SDR;
+    DynamicRange result = RANGE_UNKNOWN;
+    for (const char* p = range; *p; ++p) {
+        if (strncasecmp(p, "dolby", 5) == 0) {
+            return DOLBYVISION;
+        }
+        if (strncasecmp(p, "hdr", 3) == 0 || strncasecmp(p, "hlg", 3) == 0) {
+            result = HDR10;
+        }
     }
+    return result;
 }
 
 static int parse_http_url(const char* url, char* host_out, size_t host_sz, char* port_out, size_t port_sz, char* path_out, size_t path_sz)
@@ -459,6 +463,20 @@ int get_daemon_flavor(char* host, ushort rpc_port, AmbientLightingDaemon* flavor
 
 int set_hdr_state(char* host, ushort rpc_port, DynamicRange range)
 {
+    const char* lut_filename;
+    switch (range) {
+    case SDR:
+        lut_filename = LUT_FILENAME_SDR;
+        break;
+    case HDR10:
+        lut_filename = LUT_FILENAME_HDR;
+        break;
+    case DOLBYVISION:
+        lut_filename = LUT_FILENAME_DOLBYVISION;
+        break;
+    default:
+        return -1;
+    }
     int ret = 0;
 
     if (daemon_flavor == DAEMON_NOT_SET || daemon_flavor == DAEMON_INVALID) {
@@ -482,18 +500,6 @@ int set_hdr_state(char* host, ushort rpc_port, DynamicRange range)
     jobject_set(post_body, j_cstr_to_buffer("command"), jstring_create("videomodehdr"));
     jobject_set(post_body, j_cstr_to_buffer("HDR"), jnumber_create_i32(1));
 
-    const char* lut_filename = "";
-    switch (range) {
-    case SDR:
-        lut_filename = LUT_FILENAME_SDR;
-        break;
-    case HDR10:
-        lut_filename = LUT_FILENAME_HDR;
-        break;
-    case DOLBYVISION:
-        lut_filename = LUT_FILENAME_DOLBYVISION;
-        break;
-    }
     jobject_set(post_body, j_cstr_to_buffer("flatbuffers_user_lut_filename"), jstring_create(lut_filename));
 
     if ((ret = send_rpc_message(host, rpc_port, post_body, &response_body_jval)) != 0) {

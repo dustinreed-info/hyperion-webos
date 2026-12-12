@@ -525,6 +525,21 @@ static bool power_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg,
     return true;
 }
 
+// Both sources can report an unknown mode while the HDMI signal settles.
+static bool update_dynamic_range(service_t* service, DynamicRange range)
+{
+    if (range == RANGE_UNKNOWN) {
+        return false;
+    }
+    pthread_mutex_lock(&service->rpc_sync_lock);
+    bool changed = !service->has_desired_hdr || service->desired_hdr != (int)range
+        || service->applied_hdr != (int)range;
+    service->has_desired_hdr = true;
+    service->desired_hdr = (int)range;
+    pthread_mutex_unlock(&service->rpc_sync_lock);
+    return changed;
+}
+
 static bool videooutput_callback(LSHandle* sh __attribute__((unused)), LSMessage* msg, void* data)
 {
     JSchemaInfo schema;
@@ -572,16 +587,7 @@ static bool videooutput_callback(LSHandle* sh __attribute__((unused)), LSMessage
     const char* hdr_type_str = hdr_type_buf.m_str;
     DynamicRange range = get_dynamic_range(hdr_type_str);
 
-    bool changed = false;
-    pthread_mutex_lock(&service->rpc_sync_lock);
-    if (!service->has_desired_hdr || service->desired_hdr != (int)range || service->applied_hdr != (int)range) {
-        service->has_desired_hdr = true;
-        service->desired_hdr = (int)range;
-        changed = true;
-    }
-    pthread_mutex_unlock(&service->rpc_sync_lock);
-
-    if (changed) {
+    if (update_dynamic_range(service, range)) {
         INFO("videooutput_callback: hdrType: %s", hdr_type_str);
         service_sync_hyperhdr_state(service, false);
     }
@@ -740,15 +746,7 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
                 raw_buffer dynamic_range_buf = jstring_get(dynamic_range_ref);
                 const char* dynamic_range_str = dynamic_range_buf.m_str;
                 DynamicRange range = get_dynamic_range(dynamic_range_str);
-                bool hdr_changed = false;
-                pthread_mutex_lock(&service->rpc_sync_lock);
-                if (!service->has_desired_hdr || service->desired_hdr != (int)range) {
-                    service->has_desired_hdr = true;
-                    service->desired_hdr = (int)range;
-                    hdr_changed = true;
-                }
-                pthread_mutex_unlock(&service->rpc_sync_lock);
-                if (hdr_changed) {
+                if (update_dynamic_range(service, range)) {
                     INFO("picture_callback: dynamicRange: %s", dynamic_range_str);
                 }
                 jstring_free_buffer(dynamic_range_buf);
