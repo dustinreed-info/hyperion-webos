@@ -369,9 +369,22 @@ bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
     jobject_set(jobj, j_cstr_to_buffer("uiBackend"), service->ui_backend.name ? jstring_create(service->ui_backend.name) : jnull());
     jobject_set(jobj, j_cstr_to_buffer("uiRunning"), jboolean_create(__atomic_load_n(&service->unicapture.ui_capture_running, __ATOMIC_ACQUIRE)));
     pthread_mutex_lock(&service->unicapture.vsync_lock);
-    double fps = service->unicapture.metrics.framerate;
+    const double fps = service->unicapture.metrics.framerate;
+    const double video_reads = service->unicapture.metrics.video_read_fps;
+    const double buffer_changes = service->unicapture.metrics.buffer_change_fps;
+    const double send_us = service->unicapture.metrics.send_average_us;
+    const uint32_t deliveries = service->unicapture.metrics.delivery_count;
+    const uint32_t reads = service->unicapture.metrics.video_reads;
+    const uint32_t changes = service->unicapture.metrics.buffer_changes;
     pthread_mutex_unlock(&service->unicapture.vsync_lock);
     jobject_set(jobj, j_cstr_to_buffer("framerate"), jnumber_create_f64(fps));
+    jobject_set(jobj, j_cstr_to_buffer("videoReadFps"), jnumber_create_f64(video_reads));
+    jobject_set(jobj, j_cstr_to_buffer("bufferChangeFps"), jnumber_create_f64(buffer_changes));
+    jobject_set(jobj, j_cstr_to_buffer("sendAverageUs"), jnumber_create_f64(send_us));
+    jobject_set(jobj, j_cstr_to_buffer("deliveries"), jnumber_create_f64(deliveries));
+    jobject_set(jobj, j_cstr_to_buffer("videoReads"), jnumber_create_f64(reads));
+    jobject_set(jobj, j_cstr_to_buffer("bufferChanges"), jnumber_create_f64(changes));
+    jobject_set(jobj, j_cstr_to_buffer("repeatReads"), jnumber_create_f64(reads - changes));
 
     LSMessageReply(sh, msg, jvalue_tostring_simple(jobj), &lserror);
 

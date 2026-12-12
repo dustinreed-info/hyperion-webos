@@ -270,6 +270,11 @@ void* unicapture_run(void* data)
     size_t blend_alpha_y_capacity = 0;
 
     uint64_t last_sample = 0, last_ready = 0, peak_at = 0;
+    // A timer tick can read the same borrowed video buffer twice. Count
+    // rotations separately from deliveries without retaining any video data.
+    uintptr_t previous_buffer = 0;
+    uint32_t reads = 0, changes = 0;
+    uint64_t send_us = 0;
     while (__atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) {
         uint64_t now = getticks_us();
 
@@ -326,6 +331,15 @@ void* unicapture_run(void* data)
                 DBG("video_capture acquire_frame failed: %d", ret);
                 video_frame.pixel_format = PIXFMT_INVALID;
             }
+        }
+
+        if (video_frame.pixel_format != PIXFMT_INVALID && video_frame.planes[0].buffer) {
+            uintptr_t address = (uintptr_t)video_frame.planes[0].buffer;
+            ++reads;
+            changes += previous_buffer != address;
+            previous_buffer = address;
+        } else {
+            previous_buffer = 0;
         }
 
         bool video_blank_known = false;
@@ -546,12 +560,21 @@ void* unicapture_run(void* data)
         uint64_t frame_released = getticks_us();
 
         if (got_frame) {
+            send_us += frame_sent - frame_processed;
             framecounter += 1;
 
             if (framecounter % 60 == 0) {
                 double fps = (60 * 1000000.0) / (getticks_us() - framecounter_start);
                 pthread_mutex_lock(&this->vsync_lock);
                 this->metrics.framerate = fps;
+                this->metrics.video_read_fps = reads * fps / 60;
+                this->metrics.buffer_change_fps = changes * fps / 60;
+                this->metrics.send_average_us = send_us / 60.0;
+                this->metrics.delivery_count += 60;
+                this->metrics.video_reads += reads;
+                this->metrics.buffer_changes += changes;
+                reads = changes = 0;
+                send_us = 0;
                 pthread_mutex_unlock(&this->vsync_lock);
                 DBG("Framerate: %.6f FPS; timings - wait: %lldus, acquire: %lldus, convert: %lldus, process; %lldus, send: %lldus, release: %lldus",
                     fps, frame_wait - frame_start, frame_acquired - frame_wait, frame_converted - frame_acquired, frame_processed - frame_converted, frame_sent - frame_processed, frame_released - frame_sent);

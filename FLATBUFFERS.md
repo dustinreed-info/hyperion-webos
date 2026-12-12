@@ -57,3 +57,14 @@ popd
 # Overwrite existing headers
 cp *.h ${HYPERION_WEBOS_DIR}/fbs/
 ```
+
+## Measuring video delivery
+
+On a running PicCap service, use `luna-send -n 1 luna://org.webosbrew.piccap.service/status '{}'`. The service updates the following fields every 60 deliveries.
+
+- `framerate` counts deliveries per second, including repeated reads. `videoReadFps` counts acquired video buffers per second. UI-only output can continue without video reads.
+- `bufferChangeFps` counts changes of the borrowed video plane address. A different buffer can contain identical pixels. An in-place backend can update pixels at the same address. Treat this as a cadence diagnostic on rotating backends.
+- Compare deltas of `deliveries`, `videoReads`, `bufferChanges` and `repeatReads` within a session. The first video buffer after a missing input counts as a change. `sendAverageUs` measures time in the send step per delivery.
+- The optional Image fields `capture_buffer_fps_milli` and `capture_repeat_reads` carry buffer cadence and same-address reads to HyperHDR. Older readers can ignore both. No buffer address or new pixel data crosses the interface.
+
+Run `bash tests/frame_transport.sh <PicCap-build>` with the generated host tools. On the TV, keep source mode fixed, warm up the stream, and compare buffer changes with the rate of changed JPEGs and the source frame rate. A higher capture request can increase repeat reads alone.

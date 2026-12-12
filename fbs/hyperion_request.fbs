@@ -41,6 +41,10 @@ table Image {
   // Largest interval ending since the last delivered capture sample.
   capture_peak_ms:uint;
   capture_peak_age_ms:uint;
+  // Rotating video buffers observed by PicCap per second, in thousandths.
+  // Zero if unavailable. Capture reads may include repeats.
+  capture_buffer_fps_milli:uint;
+  capture_repeat_reads:uint;
 }
 
 table Clear {

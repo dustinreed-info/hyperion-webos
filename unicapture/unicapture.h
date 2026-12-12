@@ -110,6 +110,8 @@ typedef struct _unicapture_state {
 
     struct {
         double framerate;
+        double video_read_fps, buffer_change_fps, send_average_us;
+        uint32_t delivery_count, video_reads, buffer_changes;
         uint32_t restarts;
         uint32_t send_errors;
         uint32_t session, skipped;
