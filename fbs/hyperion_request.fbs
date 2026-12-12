@@ -26,6 +26,11 @@ union ImageType {RawImage, NV12Image}
 table Image {
   data:ImageType (required);
   duration:int = -1;
+  // Optional PicCap sample. Zero source means this frame carries no sample.
+  capture_source:ubyte;
+  capture_fps_milli:uint;
+  capture_restarts:uint;
+  capture_errors:uint;
 }
 
 table Clear {

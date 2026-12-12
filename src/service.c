@@ -111,7 +111,7 @@ void* connection_loop(void* data)
 {
     service_t* service = (service_t*)data;
     DBG("Starting connection loop");
-    while (service->connection_loop_running) {
+    while (__atomic_load_n(&service->connection_loop_running, __ATOMIC_ACQUIRE)) {
         INFO("Connecting hyperion-client..");
         if ((hyperion_client("webos", service->settings->address, service->settings->port,
                 service->settings->unix_socket, service->settings->priority))
@@ -119,20 +119,20 @@ void* connection_loop(void* data)
             ERR("Error! hyperion_client.");
         } else {
             INFO("hyperion-client connected!");
-            service->connected = true;
+            __atomic_store_n(&service->connected, true, __ATOMIC_RELEASE);
             service_sync_hyperhdr_state(service, true);
-            while (service->connection_loop_running) {
+            while (__atomic_load_n(&service->connection_loop_running, __ATOMIC_ACQUIRE)) {
                 if (hyperion_read() < 0) {
                     ERR("Error! Connection timeout.");
                     break;
                 }
             }
-            service->connected = false;
+            __atomic_store_n(&service->connected, false, __ATOMIC_RELEASE);
         }
 
         hyperion_destroy();
 
-        if (service->connection_loop_running) {
+        if (__atomic_load_n(&service->connection_loop_running, __ATOMIC_ACQUIRE)) {
             INFO("Connection destroyed, waiting...");
             sleep(1);
         }
@@ -143,24 +143,24 @@ void* connection_loop(void* data)
     return 0;
 }
 
-int service_feed_frame(void* data __attribute__((unused)), int width, int height, uint8_t* rgb_data)
+int service_feed_frame(void* data, int width, int height, uint8_t* rgb_data)
 {
     int ret;
-    if ((ret = hyperion_set_image(rgb_data, width, height)) != 0) {
+    if ((ret = hyperion_set_image(&((service_t*)data)->unicapture, rgb_data, width, height)) != 0) {
         WARN("Frame sending failed: %d", ret);
     }
 
-    return 0;
+    return ret;
 }
 
-int service_feed_nv12_frame(void* data __attribute__((unused)), int width, int height, uint8_t* y, uint8_t* uv, int stride_y, int stride_uv)
+int service_feed_nv12_frame(void* data, int width, int height, uint8_t* y, uint8_t* uv, int stride_y, int stride_uv)
 {
     int ret;
-    if ((ret = hyperion_set_nv12_image(y, uv, width, height, stride_y, stride_uv)) != 0) {
+    if ((ret = hyperion_set_nv12_image(&((service_t*)data)->unicapture, y, uv, width, height, stride_y, stride_uv)) != 0) {
         WARN("Frame sending failed: %d", ret);
     }
 
-    return 0;
+    return ret;
 }
 
 int service_init(service_t* service, settings_t* settings)
@@ -270,6 +270,9 @@ void service_destroy_backends(service_t* service)
 int service_destroy(service_t* service)
 {
     service_stop(service);
+    service_destroy_backends(service);
+    pthread_cond_destroy(&service->unicapture.vsync_cond);
+    pthread_mutex_destroy(&service->unicapture.vsync_lock);
     hyperion_cleanup();
     return 0;
 }
@@ -290,10 +293,10 @@ int service_start(service_t* service)
         return res;
     }
 
-    service->connection_loop_running = true;
+    __atomic_store_n(&service->connection_loop_running, true, __ATOMIC_RELEASE);
     if (pthread_create(&service->connection_thread, NULL, connection_loop, service) != 0) {
         unicapture_stop(&service->unicapture);
-        service->connection_loop_running = false;
+        __atomic_store_n(&service->connection_loop_running, false, __ATOMIC_RELEASE);
         service->running = false;
         return -1;
     }
@@ -306,7 +309,7 @@ int service_stop(service_t* service)
         return 1;
     }
 
-    service->connection_loop_running = false;
+    __atomic_store_n(&service->connection_loop_running, false, __ATOMIC_RELEASE);
     hyperion_shutdown();
     unicapture_stop(&service->unicapture);
     pthread_join(service->connection_thread, NULL);
@@ -360,12 +363,15 @@ bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
     jobject_set(jobj, j_cstr_to_buffer("elevated"), jboolean_create(getuid() == 0));
     jobject_set(jobj, j_cstr_to_buffer("version"), jstring_create(HYPERION_WEBOS_VERSION));
     jobject_set(jobj, j_cstr_to_buffer("isRunning"), jboolean_create(service->running));
-    jobject_set(jobj, j_cstr_to_buffer("connected"), jboolean_create(service->connected));
+    jobject_set(jobj, j_cstr_to_buffer("connected"), jboolean_create(__atomic_load_n(&service->connected, __ATOMIC_ACQUIRE)));
     jobject_set(jobj, j_cstr_to_buffer("videoBackend"), service->video_backend.name ? jstring_create(service->video_backend.name) : jnull());
-    jobject_set(jobj, j_cstr_to_buffer("videoRunning"), jboolean_create(service->unicapture.video_capture_running));
+    jobject_set(jobj, j_cstr_to_buffer("videoRunning"), jboolean_create(__atomic_load_n(&service->unicapture.video_capture_running, __ATOMIC_ACQUIRE)));
     jobject_set(jobj, j_cstr_to_buffer("uiBackend"), service->ui_backend.name ? jstring_create(service->ui_backend.name) : jnull());
-    jobject_set(jobj, j_cstr_to_buffer("uiRunning"), jboolean_create(service->unicapture.ui_capture_running));
-    jobject_set(jobj, j_cstr_to_buffer("framerate"), jnumber_create_f64(service->unicapture.metrics.framerate));
+    jobject_set(jobj, j_cstr_to_buffer("uiRunning"), jboolean_create(__atomic_load_n(&service->unicapture.ui_capture_running, __ATOMIC_ACQUIRE)));
+    pthread_mutex_lock(&service->unicapture.vsync_lock);
+    double fps = service->unicapture.metrics.framerate;
+    pthread_mutex_unlock(&service->unicapture.vsync_lock);
+    jobject_set(jobj, j_cstr_to_buffer("framerate"), jnumber_create_f64(fps));
 
     LSMessageReply(sh, msg, jvalue_tostring_simple(jobj), &lserror);
 
@@ -409,11 +415,25 @@ bool service_method_set_settings(LSHandle* sh, LSMessage* msg, void* data)
         return false;
     }
 
-    int res = settings_load_json(service->settings, parsed);
+    // Readers may still be using the connection address or backend names.
+    // Stage the changes and retain the running configuration if persistence fails.
+    settings_t next = *service->settings;
+    next.video_backend = strdup(service->settings->video_backend);
+    next.ui_backend = strdup(service->settings->ui_backend);
+    next.address = strdup(service->settings->address);
+    int res = -1;
+    if (next.video_backend && next.ui_backend && next.address && settings_load_json(&next, parsed) == 0
+        && next.video_backend && next.ui_backend && next.address) {
+        res = settings_save_file(&next, SETTINGS_PERSISTENCE_PATH);
+    }
     if (res == 0) {
-        if (settings_save_file(service->settings, SETTINGS_PERSISTENCE_PATH) != 0) {
-            WARN("Settings save failed");
-        }
+        const bool was_running = service->running;
+        service_destroy(service);
+        settings_t previous = *service->settings;
+        *service->settings = next;
+        next = previous;
+        service_init(service, service->settings);
+        if (was_running) res = service_start(service);
 
         const char* startup_directory = "/var/lib/webosbrew/init.d";
         const char* startup_symlink = "/var/lib/webosbrew/init.d/piccapautostart";
@@ -431,13 +451,9 @@ bool service_method_set_settings(LSHandle* sh, LSMessage* msg, void* data)
         }
     }
 
-    bool destroyed = service_destroy(service) == 0;
-
-    service_init(service, service->settings);
-
-    if (destroyed) {
-        service_start(service);
-    }
+    free(next.address);
+    free(next.ui_backend);
+    free(next.video_backend);
 
     jvalue_ref jobj = jobject_create();
     jobject_set(jobj, j_cstr_to_buffer("returnValue"), jboolean_create(res == 0));

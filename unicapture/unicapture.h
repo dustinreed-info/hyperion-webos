@@ -66,6 +66,7 @@ typedef struct _capture_backend {
     capture_terminate_t terminate;
 
     capture_wait_t wait;
+    void (*request_stop)(void* state);
 
     capture_acquire_frame_t acquire_frame;
     capture_release_frame_t release_frame;
@@ -92,9 +93,8 @@ typedef struct _unicapture_state {
     bool ui_capture_running;
     bool video_capture_running;
 
-    bool vsync_thread_running;
+    bool restart_pending;
     bool vsync_pending;
-    bool vsync_sync_initialized;
     pthread_t vsync_thread;
     pthread_mutex_t vsync_lock;
     pthread_cond_t vsync_cond;
@@ -108,6 +108,9 @@ typedef struct _unicapture_state {
 
     struct {
         double framerate;
+        uint32_t restarts;
+        uint32_t send_errors;
+        uint8_t source;
     } metrics;
 } unicapture_state_t;
 

@@ -65,6 +65,74 @@ def main():
     parser.add_argument("--sanitize", action="store_true", default=True)
     args = parser.parse_args()
 
+    # Exercise the real capture owner and wait thread with a slow backend.
+    with tempfile.TemporaryDirectory() as tmp:
+        src = (ROOT / "unicapture/unicapture.c").read_text().replace(
+            "#include <libyuv.h>", "#define ARGBBlend(...) abort()\n#define ARGBExtractAlpha(...) abort()\n#define BlendPlane(...) abort()")
+        lifecycle = Path(tmp) / "lifecycle.c"
+        lifecycle.write_text(src + r"""
+#include <stdatomic.h>
+// Simulate an in-progress backend wait. No image will be processed.
+static atomic_int active=0, terminatedWhileWaiting=0;
+void log_printf(LogLevel level, const char* module, const char* fmt, ...) {}
+void converter_init(converter_t* conv){}
+int converter_release(converter_t* conv){ return 0; }
+int converter_run(converter_t* c, frame_info_t* i, frame_info_t* o, pixel_format_t f){abort();}
+static atomic_int starts, stopped, restartRequested, acquiring, overlaps;
+static int start_stub(void* p) {atomic_fetch_add(&starts,1);return 0;}
+static int slow_acquire(void* p, frame_info_t* f) {
+  atomic_store(&acquiring,1);
+  usleep(90000);
+  atomic_store(&acquiring,0);
+  return -1;
+}
+static int restart_wait(void* p) {
+  if (!atomic_load(&restartRequested)) {
+    for (int i=0; i<500 && !atomic_load(&acquiring); ++i) usleep(1000);
+    if (!atomic_load(&acquiring)) return 0;
+    atomic_store(&restartRequested,1);
+    return -99;
+  }
+  usleep(2000);
+  return 0;
+}
+static int restart_term(void* p) {
+  if (atomic_load(&acquiring)) atomic_store(&overlaps,1);
+  atomic_fetch_add(&stopped,1);
+  return 0;
+}
+static int acquire_stub(void* p, frame_info_t* f) {return -1;}
+static int wait_stub(void* p) {atomic_store(&active,1);usleep(150000);atomic_store(&active,0);return 0;}
+static int term_stub(void* p) {atomic_store(&terminatedWhileWaiting,atomic_load(&active));return 0;}
+int main(void){
+  capture_backend_t fake={.start=start_stub,.acquire_frame=acquire_stub,.wait=wait_stub,.terminate=term_stub};
+  unicapture_state_t u;
+  unicapture_init(&u);
+  u.video_capture=&fake;
+  unicapture_start(&u);
+  for(int i=0;i<500 && !atomic_load(&active);++i) usleep(1000);
+  if(!atomic_load(&active)) return 2;
+  int ret=unicapture_stop(&u);
+  fprintf(stdout,"stop() returned %d, backend wait still active=%d, terminate() overlapped wait=%d\n",ret,atomic_load(&active),atomic_load(&terminatedWhileWaiting));
+  if (ret || atomic_load(&active) || atomic_load(&terminatedWhileWaiting)) return 3;
+  if (unicapture_stop(&u)!=1) return 4;
+  for (int i=0; i<20; ++i) if(unicapture_start(&u) || unicapture_stop(&u)) return 5;
+  fake.wait=restart_wait;
+  fake.acquire_frame=slow_acquire;
+  fake.terminate=restart_term;
+  atomic_store(&starts,0);
+  if (unicapture_start(&u)) return 6;
+  for (int i=0; i<2500 && atomic_load(&starts)<2; ++i) usleep(1000);
+  if (unicapture_stop(&u) || atomic_load(&overlaps) || u.metrics.restarts!=1) return 7;
+  if (atomic_load(&starts)!=2 || atomic_load(&stopped)!=2) return 8;
+  puts("PASS restart after -99 waits for the capture owner and joins both workers");
+  return 0;
+}
+""")
+        subprocess.run(["gcc", "-O1", "-fsanitize=address,undefined", "-Isrc", "-Iunicapture", "-pthread",
+                        str(lifecycle), "src/utils.c", "-ldl", "-o", tmp + "/check"], cwd=ROOT, check=True)
+        subprocess.run([tmp + "/check"], check=True, timeout=10)
+
     rpc_src = (ROOT / "src/json_rpc_client.c").read_text()
     svc_src = (ROOT / "src/service.c").read_text()
     uni_src = (ROOT / "unicapture/unicapture.c").read_text()

@@ -241,6 +241,15 @@ err_init:
     return ret;
 }
 
+// Wake capture_wait without invalidating buffers still owned by the reader.
+void capture_request_stop(void* state)
+{
+    auto* self = static_cast<vtcapture_backend_state_t*>(state);
+    pthread_mutex_lock(&self->buff_lock);
+    self->terminate = true;
+    pthread_mutex_unlock(&self->buff_lock);
+}
+
 int capture_terminate(void* state)
 {
     vtcapture_backend_state_t* self = (vtcapture_backend_state_t*)state;

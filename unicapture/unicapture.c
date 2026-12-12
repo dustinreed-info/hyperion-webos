@@ -131,6 +131,9 @@ int unicapture_init_backend(cap_backend_config_t* config, capture_backend_t* bac
     *(void**)(&backend->wait) = dlsym(handle, "capture_wait");
     DLSYM_ERROR_CHECK();
 
+    // Optional for older external capture backends.
+    *(void**)(&backend->request_stop) = dlsym(handle, "capture_request_stop");
+    dlerror();
     DBG("%s: loaded, initializing...", name);
 
     int ret = backend->init(config, &backend->state);
@@ -170,14 +173,12 @@ void* unicapture_vsync_handler(void* data)
 
     uint64_t next_tick_us = 0;
 
-    while (this->vsync_thread_running) {
-        if (this->vsync && this->video_capture_running && this->video_capture->wait) {
+    while (__atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) {
+        bool restart = false;
+        if (this->vsync && __atomic_load_n(&this->video_capture_running, __ATOMIC_ACQUIRE)
+            && this->video_capture->wait) {
             next_tick_us = 0;
-            if ((this->video_capture->wait(this->video_capture->state)) == -99) { // stop video capture (will be started again in unicapture_run())
-                INFO("Stopping video capture.");
-                this->video_capture->terminate(this->video_capture->state);
-                this->video_capture_running = false;
-            }
+            restart = this->video_capture->wait(this->video_capture->state) == -99;
         } else {
             uint64_t period_us = 1000000ULL / (uint64_t)(this->fps == 0 ? 30 : this->fps);
             uint64_t now_us = getticks_us();
@@ -192,7 +193,12 @@ void* unicapture_vsync_handler(void* data)
         }
         pthread_mutex_lock(&this->vsync_lock);
         this->vsync_pending = true;
-        pthread_cond_signal(&this->vsync_cond);
+        this->restart_pending = restart;
+        pthread_cond_broadcast(&this->vsync_cond);
+        // The capture owner releases its borrowed frame before restarting.
+        while (this->restart_pending && __atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) {
+            pthread_cond_wait(&this->vsync_cond, &this->vsync_lock);
+        }
         pthread_mutex_unlock(&this->vsync_lock);
     }
 
@@ -228,20 +234,14 @@ void* unicapture_run(void* data)
     uint32_t blank_video_streak = 0;
     const uint32_t UI_FALLBACK_BLANK_FRAMES = 5;
 
-    pthread_mutex_lock(&this->vsync_lock);
-    this->vsync_pending = false;
-    pthread_mutex_unlock(&this->vsync_lock);
-
     frame_info_t blended_frame = { PIXFMT_INVALID };
     frame_info_t final_frame = { PIXFMT_INVALID };
     size_t blended_frame_capacities[MAX_PLANES] = { 0 };
     uint8_t* blend_alpha_y = NULL;
     size_t blend_alpha_y_capacity = 0;
 
-    this->vsync_thread_running = true;
-    pthread_create(&this->vsync_thread, NULL, unicapture_vsync_handler, this);
-
-    while (this->running) {
+    uint64_t last_sample = 0;
+    while (__atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) {
         uint64_t now = getticks_us();
 
         if ((now - last_ui_start) > 1000000 && ui_capture != NULL && !this->ui_capture_running) {
@@ -249,7 +249,7 @@ void* unicapture_run(void* data)
             DBG("Attempting UI capture init...");
             if (ui_capture->start(ui_capture->state) == 0) {
                 INFO("UI capture started");
-                this->ui_capture_running = true;
+                __atomic_store_n(&this->ui_capture_running, true, __ATOMIC_RELEASE);
             }
         }
 
@@ -258,7 +258,7 @@ void* unicapture_run(void* data)
             DBG("Attempting video capture init...");
             if (video_capture->start(video_capture->state) == 0) {
                 INFO("Video capture started");
-                this->video_capture_running = true;
+                __atomic_store_n(&this->video_capture_running, true, __ATOMIC_RELEASE);
             }
         }
 
@@ -266,13 +266,22 @@ void* unicapture_run(void* data)
         uint64_t frame_start = getticks_us();
 
         pthread_mutex_lock(&this->vsync_lock);
-        while (this->running && !this->vsync_pending) {
+        while (__atomic_load_n(&this->running, __ATOMIC_ACQUIRE) && !this->vsync_pending) {
             pthread_cond_wait(&this->vsync_cond, &this->vsync_lock);
         }
         this->vsync_pending = false;
+        bool restart = this->restart_pending;
         pthread_mutex_unlock(&this->vsync_lock);
-        if (!this->running) {
-            break;
+        if (!__atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) break;
+        if (restart) {
+            video_capture->terminate(video_capture->state);
+            __atomic_store_n(&this->video_capture_running, false, __ATOMIC_RELEASE);
+            this->metrics.restarts++;
+            pthread_mutex_lock(&this->vsync_lock);
+            this->restart_pending = false;
+            pthread_cond_broadcast(&this->vsync_cond);
+            pthread_mutex_unlock(&this->vsync_lock);
+            continue;
         }
         uint64_t frame_wait = getticks_us();
 
@@ -350,6 +359,7 @@ void* unicapture_run(void* data)
         uint64_t frame_converted = getticks_us();
 
         bool got_frame = true;
+        uint8_t source = 3; // blended
 
         // Blend frames and prepare for sending (require matching dimensions for safe plane blending).
         // When ui_fallback is displaying UI over a blank black video plane, skip expensive ARGBExtractAlpha + BlendPlane.
@@ -438,12 +448,14 @@ void* unicapture_run(void* data)
         } else if (video_frame_converted.pixel_format != PIXFMT_INVALID
             && (ui_frame_converted.pixel_format == PIXFMT_INVALID
                 || !(video_blank_known ? video_blank : (video_frame.pixel_format == PIXFMT_YUV420_SEMI_PLANAR && nv12_frame_is_blank(&video_frame))))) {
+            source = 1; // video
             if (video_frame_converted.pixel_format == target_format) {
                 borrow_frame(&final_frame, &video_frame_converted);
             } else if (converter_run(&final_converter, &video_frame_converted, &final_frame, target_format) != 0) {
                 got_frame = false;
             }
         } else if (ui_frame_converted.pixel_format != PIXFMT_INVALID) {
+            source = this->ui_fallback ? 4 : 2; // fallback or UI only
             if (ui_frame_converted.pixel_format == target_format) {
                 borrow_frame(&final_frame, &ui_frame_converted);
             } else if (converter_run(&final_converter, &ui_frame_converted, &final_frame, target_format) != 0) {
@@ -472,13 +484,18 @@ void* unicapture_run(void* data)
             INFO("Buffer dumped to: %s", filename);
         }
 
+        this->metrics.source = 0;
+        if (got_frame && (!last_sample || frame_processed - last_sample >= 1000000ULL)) {
+            this->metrics.source = source;
+            last_sample = frame_processed;
+        }
         if (got_frame && this->callback != NULL && (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB)) {
-            this->callback(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer);
+            if (this->callback(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer)) this->metrics.send_errors++;
         }
 
         if (got_frame && this->callback_nv12 != NULL && target_format == PIXFMT_YUV420_SEMI_PLANAR) {
-            this->callback_nv12(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer,
-                final_frame.planes[1].buffer, final_frame.planes[0].stride, final_frame.planes[1].stride);
+            if (this->callback_nv12(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer,
+                final_frame.planes[1].buffer, final_frame.planes[0].stride, final_frame.planes[1].stride)) this->metrics.send_errors++;
         }
 
         uint64_t frame_sent = getticks_us();
@@ -498,7 +515,9 @@ void* unicapture_run(void* data)
 
             if (framecounter % 60 == 0) {
                 double fps = (60 * 1000000.0) / (getticks_us() - framecounter_start);
+                pthread_mutex_lock(&this->vsync_lock);
                 this->metrics.framerate = fps;
+                pthread_mutex_unlock(&this->vsync_lock);
                 DBG("Framerate: %.6f FPS; timings - wait: %lldus, acquire: %lldus, convert: %lldus, process; %lldus, send: %lldus, release: %lldus",
                     fps, frame_wait - frame_start, frame_acquired - frame_wait, frame_converted - frame_acquired, frame_processed - frame_converted, frame_sent - frame_processed, frame_released - frame_sent);
 
@@ -514,22 +533,21 @@ void* unicapture_run(void* data)
 
     INFO("Shutting down...");
 
-    if (this->vsync_thread_running) {
-        DBG("Waiting for vsync thread to finish...");
-        this->vsync_thread_running = false;
-        pthread_join(this->vsync_thread, NULL);
+    if (this->video_capture_running && video_capture->request_stop) {
+        video_capture->request_stop(video_capture->state);
     }
+    pthread_join(this->vsync_thread, NULL);
 
     if (this->ui_capture_running) {
         DBG("Terminating UI capture...");
         ui_capture->terminate(ui_capture->state);
-        this->ui_capture_running = false;
+        __atomic_store_n(&this->ui_capture_running, false, __ATOMIC_RELEASE);
     }
 
     if (this->video_capture_running) {
         DBG("Terminating Video capture...");
         video_capture->terminate(video_capture->state);
-        this->video_capture_running = false;
+        __atomic_store_n(&this->video_capture_running, false, __ATOMIC_RELEASE);
     }
 
     for (int i = 0; i < MAX_PLANES; i++) {
@@ -555,41 +573,33 @@ void unicapture_init(unicapture_state_t* this)
     this->vsync = true;
     pthread_mutex_init(&this->vsync_lock, NULL);
     pthread_cond_init(&this->vsync_cond, NULL);
-    this->vsync_sync_initialized = true;
 }
 
 int unicapture_start(unicapture_state_t* this)
 {
-    if (this->running) {
-        return 1;
+    if (__atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) return 1;
+    this->vsync_pending = false;
+    this->restart_pending = false;
+    __atomic_store_n(&this->running, true, __ATOMIC_RELEASE);
+    if (pthread_create(&this->vsync_thread, NULL, unicapture_vsync_handler, this) != 0) {
+        __atomic_store_n(&this->running, false, __ATOMIC_RELEASE);
+        return -1;
     }
-
-    if (!this->vsync_sync_initialized) {
-        pthread_mutex_init(&this->vsync_lock, NULL);
-        pthread_cond_init(&this->vsync_cond, NULL);
-        this->vsync_sync_initialized = true;
+    if (pthread_create(&this->main_thread, NULL, unicapture_run, this) != 0) {
+        __atomic_store_n(&this->running, false, __ATOMIC_RELEASE);
+        pthread_join(this->vsync_thread, NULL);
+        return -1;
     }
-
-    this->running = true;
-    pthread_create(&this->main_thread, NULL, unicapture_run, this);
-
     return 0;
 }
 
 int unicapture_stop(unicapture_state_t* this)
 {
-    if (!this->running) {
-        return 1;
-    }
-
-    this->running = false;
-    this->vsync_thread_running = false;
-    if (this->vsync_sync_initialized) {
-        pthread_mutex_lock(&this->vsync_lock);
-        pthread_cond_broadcast(&this->vsync_cond);
-        pthread_mutex_unlock(&this->vsync_lock);
-    }
+    pthread_mutex_lock(&this->vsync_lock);
+    bool running = __atomic_exchange_n(&this->running, false, __ATOMIC_ACQ_REL);
+    pthread_cond_broadcast(&this->vsync_cond);
+    pthread_mutex_unlock(&this->vsync_lock);
+    if (!running) return 1;
     pthread_join(this->main_thread, NULL);
-
     return 0;
 }
