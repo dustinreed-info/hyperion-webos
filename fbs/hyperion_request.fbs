@@ -38,6 +38,9 @@ table Image {
   capture_last_wait_ms:uint;
   capture_gaps:uint;
   capture_last_gap_ms:uint;
+  // Largest interval ending since the last delivered capture sample.
+  capture_peak_ms:uint;
+  capture_peak_age_ms:uint;
 }
 
 table Clear {

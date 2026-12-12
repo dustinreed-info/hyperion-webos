@@ -123,6 +123,13 @@ int main(void){
   uint32_t gaps=0, last=0;
   record_interval(50000,&gaps,&last); record_interval(260000,&gaps,&last);
   if (gaps!=1 || last!=260) return 11;
+  if (!record_ready(&u,2500000) || record_ready(&u,66000)) return 13;
+  if (u.metrics.peak_ms!=2500 || u.metrics.last_gap_ms!=66) return 14;
+  u.metrics.source=1;
+  record_send(&u, UNICAPTURE_SKIPPED);
+  if (u.metrics.peak_ms!=2500) return 15;
+  record_send(&u, 0);
+  if (u.metrics.peak_ms) return 16;
   for (int i=0; i<20; ++i) if(unicapture_start(&u) || unicapture_stop(&u)) return 5;
   if (u.metrics.session==session || u.metrics.skipped || u.metrics.send_errors) return 12;
   fake.wait=restart_wait;

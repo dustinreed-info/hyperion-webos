@@ -115,6 +115,7 @@ typedef struct _unicapture_state {
         uint32_t session, skipped;
         uint32_t waits, last_wait_ms;
         uint32_t gaps, last_gap_ms;
+        uint32_t peak_ms, peak_age_ms;
         uint8_t source;
     } metrics;
 } unicapture_state_t;

@@ -220,10 +220,24 @@ static void record_interval(uint64_t us, uint32_t* count, uint32_t* last_ms)
     *last_ms = ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
 }
 
+// Keep the largest gap until its sample has actually been sent. Do not
+// lose a long stall to a smaller interval before the next sample.
+static bool record_ready(unicapture_state_t* state, uint64_t interval_us)
+{
+    record_interval(interval_us, &state->metrics.gaps, &state->metrics.last_gap_ms);
+    uint64_t ms = interval_us / 1000;
+    if (ms > 50 && ms >= state->metrics.peak_ms) {
+        state->metrics.peak_ms = state->metrics.last_gap_ms;
+        return true;
+    }
+    return false;
+}
+
 static void record_send(unicapture_state_t* state, int result)
 {
     if (result == UNICAPTURE_SKIPPED) state->metrics.skipped++;
     else if (result != 0) state->metrics.send_errors++;
+    else if (state->metrics.source) state->metrics.peak_ms = 0;
 }
 
 void* unicapture_run(void* data)
@@ -255,7 +269,7 @@ void* unicapture_run(void* data)
     uint8_t* blend_alpha_y = NULL;
     size_t blend_alpha_y_capacity = 0;
 
-    uint64_t last_sample = 0, last_ready = 0;
+    uint64_t last_sample = 0, last_ready = 0, peak_at = 0;
     while (__atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) {
         uint64_t now = getticks_us();
 
@@ -501,12 +515,13 @@ void* unicapture_run(void* data)
         }
 
         if (got_frame) {
-            if (last_ready) record_interval(frame_processed - last_ready, &this->metrics.gaps, &this->metrics.last_gap_ms);
+            if (last_ready && record_ready(this, frame_processed - last_ready)) peak_at = frame_processed;
             last_ready = frame_processed;
         }
         this->metrics.source = 0;
         if (got_frame && (!last_sample || frame_processed - last_sample >= 1000000ULL)) {
             this->metrics.source = source;
+            this->metrics.peak_age_ms = this->metrics.peak_ms ? (uint32_t)((frame_processed - peak_at) / 1000) : 0;
             last_sample = frame_processed;
         }
         if (got_frame && this->callback != NULL && (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB)) {

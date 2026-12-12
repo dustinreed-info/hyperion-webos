@@ -39,11 +39,15 @@ int main(void)
     capture.metrics.session = 37;
     capture.metrics.skipped = 2;
     capture.metrics.last_wait_ms = 67;
+    capture.metrics.peak_ms = 2500;
+    capture.metrics.peak_age_ms = 940;
     assert(!hyperion_set_image(&capture, data, 2, 2));
     hyperionnet_Image_table_t image = hyperionnet_Request_command(receive_request(pair[1]));
     assert(hyperionnet_Image_capture_session(image) == 37);
     assert(hyperionnet_Image_capture_skipped(image) == 2);
     assert(hyperionnet_Image_capture_last_wait_ms(image) == 67);
+    assert(hyperionnet_Image_capture_peak_ms(image) == 2500);
+    assert(hyperionnet_Image_capture_peak_age_ms(image) == 940);
     capture.metrics.source = 0;
     assert(!hyperion_set_nv12_image(&capture, data, data, 2, 2, 2, 2));
     image = hyperionnet_Request_command(receive_request(pair[1]));
