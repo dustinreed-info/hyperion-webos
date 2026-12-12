@@ -146,7 +146,7 @@ void* connection_loop(void* data)
 int service_feed_frame(void* data, int width, int height, uint8_t* rgb_data)
 {
     int ret;
-    if ((ret = hyperion_set_image(&((service_t*)data)->unicapture, rgb_data, width, height)) != 0) {
+    if ((ret = hyperion_set_image(&((service_t*)data)->unicapture, rgb_data, width, height)) < 0) {
         WARN("Frame sending failed: %d", ret);
     }
 
@@ -156,7 +156,7 @@ int service_feed_frame(void* data, int width, int height, uint8_t* rgb_data)
 int service_feed_nv12_frame(void* data, int width, int height, uint8_t* y, uint8_t* uv, int stride_y, int stride_uv)
 {
     int ret;
-    if ((ret = hyperion_set_nv12_image(&((service_t*)data)->unicapture, y, uv, width, height, stride_y, stride_uv)) != 0) {
+    if ((ret = hyperion_set_nv12_image(&((service_t*)data)->unicapture, y, uv, width, height, stride_y, stride_uv)) < 0) {
         WARN("Frame sending failed: %d", ret);
     }
 

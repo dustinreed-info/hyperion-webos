@@ -275,7 +275,6 @@ int capture_acquire_frame(void* state, frame_info_t* frame)
     pthread_mutex_lock(&self->buff_lock);
     if (self->buff_valid) {
         local_buff = self->buff;
-        self->curr_buff = local_buff.start_addr0;
         self->buff_valid = false;
         have_buff = true;
     }
@@ -287,11 +286,8 @@ int capture_acquire_frame(void* state, frame_info_t* frame)
             ERR("vtCapture_currentCaptureBuffInfo() failed: %d", ret);
             return -1;
         }
-        pthread_mutex_lock(&self->buff_lock);
-        self->buff = local_buff;
-        self->curr_buff = local_buff.start_addr0;
-        self->buff_valid = false;
-        pthread_mutex_unlock(&self->buff_lock);
+        // A fallback read belongs only to this caller. The wait thread owns
+        // curr_buff and may have published a new pair during the driver call.
     }
 
     frame->pixel_format = PIXFMT_YUV420_SEMI_PLANAR; // ToDo: I guess?!

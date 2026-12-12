@@ -116,7 +116,15 @@ int main(void){
   fprintf(stdout,"stop() returned %d, backend wait still active=%d, terminate() overlapped wait=%d\n",ret,atomic_load(&active),atomic_load(&terminatedWhileWaiting));
   if (ret || atomic_load(&active) || atomic_load(&terminatedWhileWaiting)) return 3;
   if (unicapture_stop(&u)!=1) return 4;
+  uint32_t session=u.metrics.session;
+  if (!session) return 9;
+  record_send(&u, UNICAPTURE_SKIPPED); record_send(&u, -1); record_send(&u, 0);
+  if (u.metrics.skipped!=1 || u.metrics.send_errors!=1) return 10;
+  uint32_t gaps=0, last=0;
+  record_interval(50000,&gaps,&last); record_interval(260000,&gaps,&last);
+  if (gaps!=1 || last!=260) return 11;
   for (int i=0; i<20; ++i) if(unicapture_start(&u) || unicapture_stop(&u)) return 5;
+  if (u.metrics.session==session || u.metrics.skipped || u.metrics.send_errors) return 12;
   fake.wait=restart_wait;
   fake.acquire_frame=slow_acquire;
   fake.terminate=restart_term;
@@ -318,6 +326,14 @@ int main() {
     assert(capture_init(&cfg, &st) == 0);
     assert(capture_start(st) == 0);
 
+    // A fallback acquisition before the first wait must not consume its slot.
+    frame_info_t initial{};
+    assert(capture_acquire_frame(st, &initial) == 0);
+    auto* backend = reinterpret_cast<vtcapture_backend_state_t*>(st);
+    assert(backend->curr_buff == nullptr && !backend->buff_valid);
+    assert(capture_wait(st) == 0);
+    assert(capture_acquire_frame(st, &initial) == 0);
+    assert(backend->curr_buff == reinterpret_cast<char*>(g_y[0]));
     pthread_t thr;
     assert(pthread_create(&thr, nullptr, producer, st) == 0);
 

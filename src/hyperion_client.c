@@ -189,37 +189,50 @@ void hyperion_cleanup(void)
     _tx_cap = 0;
 }
 
-int hyperion_set_image(const unicapture_state_t* capture, const unsigned char* image, int width, int height)
+// Registration can succeed without sending the pending image.
+static int frame_status(void)
 {
     if (__atomic_load_n(&sockfd, __ATOMIC_ACQUIRE) < 0 || !__atomic_load_n(&_connected, __ATOMIC_ACQUIRE))
-        return 0;
-    if (!__atomic_load_n(&_registered, __ATOMIC_ACQUIRE))
-        return _maybe_register();
+        return UNICAPTURE_SKIPPED;
+    if (!__atomic_load_n(&_registered, __ATOMIC_ACQUIRE)) {
+        _maybe_register();
+        return UNICAPTURE_SKIPPED;
+    }
+    return 0;
+}
+
+static hyperionnet_Image_ref_t create_image(const unicapture_state_t* capture, hyperionnet_ImageType_union_ref_t image)
+{
+    if (!capture->metrics.source)
+        return hyperionnet_Image_create(&_frame_builder, image, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    return hyperionnet_Image_create(&_frame_builder, image, -1,
+        capture->metrics.source, (uint32_t)(capture->metrics.framerate * 1000),
+        capture->metrics.restarts, capture->metrics.send_errors, capture->metrics.session,
+        capture->metrics.skipped, capture->metrics.waits, capture->metrics.last_wait_ms,
+        capture->metrics.gaps, capture->metrics.last_gap_ms);
+}
+
+int hyperion_set_image(const unicapture_state_t* capture, const unsigned char* image, int width, int height)
+{
+    if (frame_status()) return UNICAPTURE_SKIPPED;
 
     _reset_frame_builder();
     flatbuffers_uint8_vec_ref_t imgData = flatcc_builder_create_type_vector(&_frame_builder, image, (size_t)width * (size_t)height * 3);
     hyperionnet_RawImage_ref_t rawImg = hyperionnet_RawImage_create(&_frame_builder, imgData, width, height);
-    hyperionnet_Image_ref_t imageReq = hyperionnet_Image_create(&_frame_builder, hyperionnet_ImageType_as_RawImage(rawImg), -1,
-        capture->metrics.source, capture->metrics.source ? (uint32_t)(capture->metrics.framerate * 1000) : 0,
-        capture->metrics.source ? capture->metrics.restarts : 0, capture->metrics.source ? capture->metrics.send_errors : 0);
+    hyperionnet_Image_ref_t imageReq = create_image(capture, hyperionnet_ImageType_as_RawImage(rawImg));
     hyperionnet_Request_create_as_root(&_frame_builder, hyperionnet_Command_as_Image(imageReq));
     return _send_frame_builder();
 }
 
 int hyperion_set_nv12_image(const unicapture_state_t* capture, const uint8_t* y, const uint8_t* uv, int width, int height, int stride_y, int stride_uv)
 {
-    if (__atomic_load_n(&sockfd, __ATOMIC_ACQUIRE) < 0 || !__atomic_load_n(&_connected, __ATOMIC_ACQUIRE))
-        return 0;
-    if (!__atomic_load_n(&_registered, __ATOMIC_ACQUIRE))
-        return _maybe_register();
+    if (frame_status()) return UNICAPTURE_SKIPPED;
 
     _reset_frame_builder();
     flatbuffers_uint8_vec_ref_t yData = flatcc_builder_create_type_vector(&_frame_builder, y, (size_t)stride_y * (size_t)height);
     flatbuffers_uint8_vec_ref_t uvData = flatcc_builder_create_type_vector(&_frame_builder, uv, (size_t)stride_uv * (size_t)height / 2);
     hyperionnet_RawImage_ref_t nv12Img = hyperionnet_NV12Image_create(&_frame_builder, yData, uvData, width, height, stride_y, stride_uv);
-    hyperionnet_Image_ref_t imageReq = hyperionnet_Image_create(&_frame_builder, hyperionnet_ImageType_as_NV12Image(nv12Img), -1,
-        capture->metrics.source, capture->metrics.source ? (uint32_t)(capture->metrics.framerate * 1000) : 0,
-        capture->metrics.source ? capture->metrics.restarts : 0, capture->metrics.source ? capture->metrics.send_errors : 0);
+    hyperionnet_Image_ref_t imageReq = create_image(capture, hyperionnet_ImageType_as_NV12Image(nv12Img));
     hyperionnet_Request_create_as_root(&_frame_builder, hyperionnet_Command_as_Image(imageReq));
     return _send_frame_builder();
 }
@@ -306,15 +319,7 @@ int _write_message(const void* buffer, size_t size)
 
 int _send_message(const void* buffer, size_t size)
 {
-    if (__atomic_load_n(&sockfd, __ATOMIC_ACQUIRE) < 0)
-        return 0;
-    if (!__atomic_load_n(&_connected, __ATOMIC_ACQUIRE))
-        return 0;
-
-    if (!__atomic_load_n(&_registered, __ATOMIC_ACQUIRE)) {
-        return _maybe_register();
-    }
-
+    if (frame_status()) return UNICAPTURE_SKIPPED;
     return _write_message(buffer, size);
 }
 

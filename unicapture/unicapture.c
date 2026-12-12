@@ -211,6 +211,21 @@ void* unicapture_vsync_handler(void* data)
     return NULL;
 }
 
+// Keep timing in the capture thread and publish only on the existing sample frame.
+static void record_interval(uint64_t us, uint32_t* count, uint32_t* last_ms)
+{
+    uint64_t ms = us / 1000;
+    if (ms <= 50) return;
+    ++*count;
+    *last_ms = ms > UINT32_MAX ? UINT32_MAX : (uint32_t)ms;
+}
+
+static void record_send(unicapture_state_t* state, int result)
+{
+    if (result == UNICAPTURE_SKIPPED) state->metrics.skipped++;
+    else if (result != 0) state->metrics.send_errors++;
+}
+
 void* unicapture_run(void* data)
 {
     unicapture_state_t* this = (unicapture_state_t*)data;
@@ -240,7 +255,7 @@ void* unicapture_run(void* data)
     uint8_t* blend_alpha_y = NULL;
     size_t blend_alpha_y_capacity = 0;
 
-    uint64_t last_sample = 0;
+    uint64_t last_sample = 0, last_ready = 0;
     while (__atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) {
         uint64_t now = getticks_us();
 
@@ -284,6 +299,7 @@ void* unicapture_run(void* data)
             continue;
         }
         uint64_t frame_wait = getticks_us();
+        record_interval(frame_wait - frame_start, &this->metrics.waits, &this->metrics.last_wait_ms);
 
         frame_info_t ui_frame = { PIXFMT_INVALID };
         frame_info_t ui_frame_converted = { PIXFMT_INVALID };
@@ -484,18 +500,22 @@ void* unicapture_run(void* data)
             INFO("Buffer dumped to: %s", filename);
         }
 
+        if (got_frame) {
+            if (last_ready) record_interval(frame_processed - last_ready, &this->metrics.gaps, &this->metrics.last_gap_ms);
+            last_ready = frame_processed;
+        }
         this->metrics.source = 0;
         if (got_frame && (!last_sample || frame_processed - last_sample >= 1000000ULL)) {
             this->metrics.source = source;
             last_sample = frame_processed;
         }
         if (got_frame && this->callback != NULL && (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB)) {
-            if (this->callback(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer)) this->metrics.send_errors++;
+            record_send(this, this->callback(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer));
         }
 
         if (got_frame && this->callback_nv12 != NULL && target_format == PIXFMT_YUV420_SEMI_PLANAR) {
-            if (this->callback_nv12(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer,
-                final_frame.planes[1].buffer, final_frame.planes[0].stride, final_frame.planes[1].stride)) this->metrics.send_errors++;
+            record_send(this, this->callback_nv12(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer,
+                final_frame.planes[1].buffer, final_frame.planes[0].stride, final_frame.planes[1].stride));
         }
 
         uint64_t frame_sent = getticks_us();
@@ -580,6 +600,8 @@ int unicapture_start(unicapture_state_t* this)
     if (__atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) return 1;
     this->vsync_pending = false;
     this->restart_pending = false;
+    memset(&this->metrics, 0, sizeof(this->metrics));
+    this->metrics.session = (uint32_t)getticks_us() | 1U;
     __atomic_store_n(&this->running, true, __ATOMIC_RELEASE);
     if (pthread_create(&this->vsync_thread, NULL, unicapture_vsync_handler, this) != 0) {
         __atomic_store_n(&this->running, false, __ATOMIC_RELEASE);

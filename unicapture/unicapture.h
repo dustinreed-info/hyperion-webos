@@ -76,6 +76,8 @@ typedef struct _capture_backend {
  * Callback for submitting new image data to hyperion
  * To be called from capture backend implementation
  */
+// A positive skip differs from an attempted write that returned an error.
+enum { UNICAPTURE_SKIPPED = 1 };
 typedef int (*unicapture_imagedata_callback_t)(void* data, int width, int height, uint8_t* rgb_data);
 typedef int (*unicapture_imagedata_nv12_callback_t)(void* data, int width, int height, uint8_t* y, uint8_t* uv, int stride_y, int stride_uv);
 
@@ -110,6 +112,9 @@ typedef struct _unicapture_state {
         double framerate;
         uint32_t restarts;
         uint32_t send_errors;
+        uint32_t session, skipped;
+        uint32_t waits, last_wait_ms;
+        uint32_t gaps, last_gap_ms;
         uint8_t source;
     } metrics;
 } unicapture_state_t;
