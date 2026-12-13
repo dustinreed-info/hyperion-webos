@@ -87,6 +87,20 @@ typedef struct {
     uint32_t ui_reads, alpha_checks, transparent, over_budget, budget_us;
 } capture_timing_t;
 
+// Only aggregates. The previous two windows keep rotating after a dip.
+typedef struct {
+    capture_timing_t timing;
+    double fps, send_us;
+    uint32_t deliveries, longest_gap_us, restarts;
+    uint8_t source, range, game;
+} capture_window_t;
+
+typedef struct {
+    capture_window_t previous[2], incident[5];
+    uint8_t previous_count, count, trigger, recovery;
+    uint32_t events;
+} capture_history_t;
+
 typedef struct _unicapture_state {
     capture_backend_t* ui_capture;
     capture_backend_t* video_capture;
@@ -121,6 +135,7 @@ typedef struct _unicapture_state {
     struct {
         double framerate;
         capture_timing_t timing;
+        capture_history_t history;
         double video_read_fps, buffer_change_fps, send_average_us;
         uint32_t delivery_count, video_reads, buffer_changes;
         uint32_t restarts;

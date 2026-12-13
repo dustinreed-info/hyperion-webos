@@ -352,6 +352,44 @@ bool service_method_stop(LSHandle* sh, LSMessage* msg, void* data)
     return false;
 }
 
+// Serialize the snapshot after releasing the capture thread's status lock.
+static jvalue_ref capture_incident(const capture_history_t* history)
+{
+    jvalue_ref report = jobject_create();
+    jvalue_ref windows = jarray_create(NULL);
+    jobject_set(report, j_cstr_to_buffer("events"), jnumber_create_f64(history->events));
+    jobject_set(report, j_cstr_to_buffer("trigger"), jnumber_create_f64(history->trigger));
+    for (unsigned i = 0; i < history->count; ++i) {
+        const capture_window_t* w = &history->incident[i];
+        const capture_timing_t* t = &w->timing;
+        jvalue_ref row = jobject_create();
+        jobject_set(row, j_cstr_to_buffer("deliveries"), jnumber_create_f64(w->deliveries));
+        jobject_set(row, j_cstr_to_buffer("framerate"), jnumber_create_f64(w->fps));
+        jobject_set(row, j_cstr_to_buffer("longestGapUs"), jnumber_create_f64(w->longest_gap_us));
+        jobject_set(row, j_cstr_to_buffer("restarts"), jnumber_create_f64(w->restarts));
+        jobject_set(row, j_cstr_to_buffer("source"), jnumber_create_f64(w->source));
+        jobject_set(row, j_cstr_to_buffer("range"), jnumber_create_f64(w->range));
+        jobject_set(row, j_cstr_to_buffer("game"), jnumber_create_f64(w->game));
+        jobject_set(row, j_cstr_to_buffer("frameBudgetUs"), jnumber_create_f64(t->budget_us));
+        jobject_set(row, j_cstr_to_buffer("overBudgetLast60"), jnumber_create_f64(t->over_budget));
+        jobject_set(row, j_cstr_to_buffer("uiReadsLast60"), jnumber_create_f64(t->ui_reads));
+        jobject_set(row, j_cstr_to_buffer("alphaChecksLast60"), jnumber_create_f64(t->alpha_checks));
+        jobject_set(row, j_cstr_to_buffer("transparentLast60"), jnumber_create_f64(t->transparent));
+        jobject_set(row, j_cstr_to_buffer("sendAverageUs"), jnumber_create_f64(w->send_us));
+        jobject_set(row, j_cstr_to_buffer("waitAverageUs"), jnumber_create_f64(t->wait_us));
+        jobject_set(row, j_cstr_to_buffer("videoAverageUs"), jnumber_create_f64(t->video_us));
+        jobject_set(row, j_cstr_to_buffer("blankAverageUs"), jnumber_create_f64(t->blank_us));
+        jobject_set(row, j_cstr_to_buffer("uiAverageUs"), jnumber_create_f64(t->ui_us));
+        jobject_set(row, j_cstr_to_buffer("alphaAverageUs"), jnumber_create_f64(t->alpha_us));
+        jobject_set(row, j_cstr_to_buffer("convertAverageUs"), jnumber_create_f64(t->convert_us));
+        jobject_set(row, j_cstr_to_buffer("processAverageUs"), jnumber_create_f64(t->process_us));
+        jobject_set(row, j_cstr_to_buffer("releaseAverageUs"), jnumber_create_f64(t->release_us));
+        jarray_append(windows, row);
+    }
+    jobject_set(report, j_cstr_to_buffer("windows"), windows);
+    return report;
+}
+
 bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
 {
     service_t* service = (service_t*)data;
@@ -369,6 +407,7 @@ bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
     jobject_set(jobj, j_cstr_to_buffer("uiBackend"), service->ui_backend.name ? jstring_create(service->ui_backend.name) : jnull());
     jobject_set(jobj, j_cstr_to_buffer("uiRunning"), jboolean_create(__atomic_load_n(&service->unicapture.ui_capture_running, __ATOMIC_ACQUIRE)));
     pthread_mutex_lock(&service->unicapture.vsync_lock);
+    const capture_history_t history = service->unicapture.metrics.history;
     const double fps = service->unicapture.metrics.framerate;
     const double video_reads = service->unicapture.metrics.video_read_fps;
     const double buffer_changes = service->unicapture.metrics.buffer_change_fps;
@@ -378,6 +417,7 @@ bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
     const uint32_t reads = service->unicapture.metrics.video_reads;
     const uint32_t changes = service->unicapture.metrics.buffer_changes;
     pthread_mutex_unlock(&service->unicapture.vsync_lock);
+    if (history.count) jobject_set(jobj, j_cstr_to_buffer("lastSlowdown"), capture_incident(&history));
     jobject_set(jobj, j_cstr_to_buffer("framerate"), jnumber_create_f64(fps));
     jobject_set(jobj, j_cstr_to_buffer("videoReadFps"), jnumber_create_f64(video_reads));
     jobject_set(jobj, j_cstr_to_buffer("bufferChangeFps"), jnumber_create_f64(buffer_changes));

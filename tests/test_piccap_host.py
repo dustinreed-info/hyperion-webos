@@ -120,6 +120,28 @@ static int sample_release(void* p, frame_info_t* f) {return 0;}
 static int wait_stub(void* p) {atomic_store(&active,1);usleep(150000);atomic_store(&active,0);return 0;}
 static int term_stub(void* p) {atomic_store(&terminatedWhileWaiting,atomic_load(&active));return 0;}
 int main(void){
+  capture_history_t h={0};
+  capture_window_t sample={.fps=18.58};
+  record_window(&h,sample,60);
+  if (h.count) return 40; // ignore startup
+  sample.fps=59.98;
+  for (int n=1;n<=3;n++){sample.deliveries=n*60;record_window(&h,sample,60);}
+  sample.fps=18.58;
+  sample.longest_gap_us=93000;
+  record_window(&h,sample,60);
+  for (int i=0;i<8;++i)record_window(&h,sample,60);
+  if(h.count!=5 || h.events!=1 || h.trigger!=2 || h.incident[0].deliveries!=120 ||
+     h.incident[1].deliveries!=180 || h.incident[2].longest_gap_us!=93000) return 41;
+  sample.fps=29.98;
+  for(int i=0;i<5;++i)record_window(&h,sample,30);
+  if(h.events!=1 || h.incident[2].fps!=18.58) return 42;
+  sample.fps=18.58;
+  record_window(&h,sample,30);
+  if(h.events!=2 || h.count!=3 || h.incident[0].fps!=29.98) return 43;
+  h=(capture_history_t){0};
+  for(int i=0;i<10;++i)record_window(&h,sample,24);
+  if(h.count) return 44;
+  puts("PASS slowdown history, startup, bounded incident, recovery and low rate");
   capture_backend_t fake={.start=start_stub,.acquire_frame=acquire_stub,.wait=wait_stub,.terminate=term_stub};
   unicapture_state_t u;
   unicapture_init(&u);

@@ -460,6 +460,30 @@ static void record_send(unicapture_state_t* state, int result)
     else if (state->metrics.source) state->metrics.peak_ms = 0;
 }
 
+// Called under vsync_lock once per 60 prepared frames. Save a single
+// incident, then require two healthy samples before a new one can replace it.
+static void record_window(capture_history_t* history, capture_window_t sample, uint32_t rate)
+{
+    double threshold = (rate ? rate : 30) * 0.75;
+    if (threshold > 30) threshold = 30;
+    bool slow = sample.fps < threshold;
+    if (history->count && history->count <= history->trigger + 2) {
+        history->incident[history->count++] = sample;
+    } else if (slow && history->previous_count && (!history->count || history->recovery >= 2)) {
+        history->trigger = history->previous_count;
+        for (unsigned i = 0; i < history->trigger; ++i)
+            history->incident[i] = history->previous[i];
+        history->incident[history->trigger] = sample;
+        history->count = history->trigger + 1;
+        ++history->events;
+    }
+    if (slow) history->recovery = 0;
+    else if (history->recovery < 2) ++history->recovery;
+    if (history->previous_count == 2) history->previous[0] = history->previous[1];
+    else ++history->previous_count;
+    history->previous[history->previous_count - 1] = sample;
+}
+
 void* unicapture_run(void* data)
 {
     unicapture_state_t* this = (unicapture_state_t*)data;
@@ -503,6 +527,7 @@ void* unicapture_run(void* data)
     uintptr_t previous_buffer = 0;
     uint32_t reads = 0, changes = 0;
     uint64_t send_us = 0;
+    uint32_t longest_gap_us = 0;
     capture_timing_t timing = { 0 };
     const uint32_t sample_frames = 60;
     const uint64_t frame_budget_us = 1000000ULL / (this->fps ? this->fps : 30);
@@ -765,7 +790,11 @@ void* unicapture_run(void* data)
         }
 
         if (got_frame) {
-            if (last_ready && record_ready(this, frame_processed - last_ready)) peak_at = frame_processed;
+            if (last_ready) {
+                const uint64_t gap = frame_processed - last_ready;
+                if (record_ready(this, gap)) peak_at = frame_processed;
+                if (gap > longest_gap_us) longest_gap_us = gap > UINT32_MAX ? UINT32_MAX : (uint32_t)gap;
+            }
             last_ready = frame_processed;
         }
         this->metrics.source = 0;
@@ -832,6 +861,14 @@ void* unicapture_run(void* data)
                 this->metrics.buffer_change_fps = changes * fps / sample_frames;
                 this->metrics.send_average_us = send_us / (double)sample_frames;
                 this->metrics.delivery_count += sample_frames;
+                record_window(&this->metrics.history, (capture_window_t){
+                    .timing = this->metrics.timing, .fps = fps, .send_us = this->metrics.send_average_us,
+                    .deliveries = this->metrics.delivery_count, .longest_gap_us = longest_gap_us,
+                    .restarts = this->metrics.restarts, .source = source,
+                    .range = __atomic_load_n(&this->picture_range, __ATOMIC_ACQUIRE),
+                    .game = __atomic_load_n(&this->picture_game, __ATOMIC_ACQUIRE)
+                }, this->fps);
+                longest_gap_us = 0;
                 this->metrics.video_reads += reads;
                 this->metrics.buffer_changes += changes;
                 reads = changes = 0;

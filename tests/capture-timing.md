@@ -40,3 +40,11 @@ For surfaces of at least 320 × 180 pixels by area and at least 16 rows, the cap
 The scanner starts up to two helpers on systems with at least four online CPUs, one on smaller multicore or unknown systems and none on a single core. If thread creation fails, any running helpers remain usable and the capture thread can process all rows by itself. The synthetic test exercises each of these cases, including failure to create a second helper.
 
 On one LG C1, 32 interleaved comparisons on one transparent 640 × 360 HAL_GAL surface measured a median of 14.39 ms for a fixed two-way split and 8.80 ms with three readers claiming four rows at a time. Mean process CPU times were 24.36 and 23.53 ms per scan. This excludes acquisition, transmission and tick waits. The regular capture service was also running. Compare whole-service throughput separately.
+
+## Last slowdown
+
+After startup, the service retains the most recent slowdown in memory even if the frontend was closed. The trigger is a completed window below 30 fps or below 75% of the configured rate, whichever threshold is lower. The first sample is ignored as a trigger. Each window spans 60 prepared frames. A stall that never completes a window cannot be reported until capture resumes.
+
+The optional status field `lastSlowdown` contains an incident count, a zero-based `trigger` index and up to five chronological `windows`. Up to two preceding windows and two following ones surround the trigger. Two healthy windows rearm the recorder. A capture restart clears the history. Each sample contains stage averages, UI counts, a peak interval between prepared frames, backend restart count and the source, range and game flags at the end of the window. The recorder retains no image data and makes no storage writes.
+
+For an offline snapshot, run the status command above after the frame rate recovers. The last window can still be filling in. A high wait average can indicate pacing or source delay. A single high work average does not establish a cause.
