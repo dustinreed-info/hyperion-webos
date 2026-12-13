@@ -373,6 +373,7 @@ bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
     const double video_reads = service->unicapture.metrics.video_read_fps;
     const double buffer_changes = service->unicapture.metrics.buffer_change_fps;
     const double send_us = service->unicapture.metrics.send_average_us;
+    const capture_timing_t timing = service->unicapture.metrics.timing;
     const uint32_t deliveries = service->unicapture.metrics.delivery_count;
     const uint32_t reads = service->unicapture.metrics.video_reads;
     const uint32_t changes = service->unicapture.metrics.buffer_changes;
@@ -381,6 +382,16 @@ bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
     jobject_set(jobj, j_cstr_to_buffer("videoReadFps"), jnumber_create_f64(video_reads));
     jobject_set(jobj, j_cstr_to_buffer("bufferChangeFps"), jnumber_create_f64(buffer_changes));
     jobject_set(jobj, j_cstr_to_buffer("sendAverageUs"), jnumber_create_f64(send_us));
+    jobject_set(jobj, j_cstr_to_buffer("waitAverageUs"), jnumber_create_f64(timing.wait_us));
+    jobject_set(jobj, j_cstr_to_buffer("videoAverageUs"), jnumber_create_f64(timing.video_us));
+    jobject_set(jobj, j_cstr_to_buffer("blankAverageUs"), jnumber_create_f64(timing.blank_us));
+    jobject_set(jobj, j_cstr_to_buffer("uiAverageUs"), jnumber_create_f64(timing.ui_us));
+    jobject_set(jobj, j_cstr_to_buffer("alphaAverageUs"), jnumber_create_f64(timing.alpha_us));
+    jobject_set(jobj, j_cstr_to_buffer("convertAverageUs"), jnumber_create_f64(timing.convert_us));
+    jobject_set(jobj, j_cstr_to_buffer("processAverageUs"), jnumber_create_f64(timing.process_us));
+    jobject_set(jobj, j_cstr_to_buffer("releaseAverageUs"), jnumber_create_f64(timing.release_us));
+    jobject_set(jobj, j_cstr_to_buffer("uiReadsLast60"), jnumber_create_f64(timing.ui_reads));
+    jobject_set(jobj, j_cstr_to_buffer("overBudgetLast60"), jnumber_create_f64(timing.over_budget));
     jobject_set(jobj, j_cstr_to_buffer("deliveries"), jnumber_create_f64(deliveries));
     jobject_set(jobj, j_cstr_to_buffer("videoReads"), jnumber_create_f64(reads));
     jobject_set(jobj, j_cstr_to_buffer("bufferChanges"), jnumber_create_f64(changes));

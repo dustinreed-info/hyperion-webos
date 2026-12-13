@@ -4,6 +4,10 @@
 #include "utils.h"
 #include <dlfcn.h>
 #include <libyuv.h>
+#include <inttypes.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +54,17 @@ static bool argb_has_nonzero_alpha(const frame_info_t* frame)
     for (int y = 0; y < height; y++, row += stride) {
         const uint8_t* p = row;
         int x = 0;
+#ifdef __ARM_NEON
+        // Read 16 BGRA pixels together from the mapped graphics surface.
+        // Test every alpha byte, including isolated one-code overlays.
+        for (; x + 15 < width; x += 16, p += 64) {
+            const uint8x16_t alpha = vld4q_u8(p).val[3];
+            const uint8x8_t mask = vorr_u8(vget_low_u8(alpha), vget_high_u8(alpha));
+            if (vget_lane_u64(vreinterpret_u64_u8(mask), 0)) {
+                return true;
+            }
+        }
+#endif
         for (; x + 1 < width; x += 2, p += 8) {
             uint64_t pair;
             memcpy(&pair, p, sizeof(pair));
@@ -275,6 +290,9 @@ void* unicapture_run(void* data)
     uintptr_t previous_buffer = 0;
     uint32_t reads = 0, changes = 0;
     uint64_t send_us = 0;
+    capture_timing_t timing = { 0 };
+    const uint32_t sample_frames = 60;
+    const uint64_t frame_budget_us = 1000000ULL / (this->fps ? this->fps : 30);
     while (__atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) {
         uint64_t now = getticks_us();
 
@@ -342,6 +360,7 @@ void* unicapture_run(void* data)
             previous_buffer = 0;
         }
 
+        uint64_t video_acquired = getticks_us();
         bool video_blank_known = false;
         bool video_blank = (video_frame.pixel_format == PIXFMT_INVALID);
         if (video_blank) {
@@ -368,6 +387,7 @@ void* unicapture_run(void* data)
                 || video_frame.pixel_format == PIXFMT_INVALID
                 || blank_video_streak >= UI_FALLBACK_BLANK_FRAMES);
 
+        uint64_t blank_checked = getticks_us();
         if (need_ui_capture) {
             if ((ret = ui_capture->acquire_frame(ui_capture->state, &ui_frame)) != 0) {
                 ui_frame.pixel_format = PIXFMT_INVALID;
@@ -383,6 +403,7 @@ void* unicapture_run(void* data)
             && ui_frame.pixel_format == PIXFMT_ARGB
             && !argb_has_nonzero_alpha(&ui_frame));
 
+        uint64_t alpha_checked = getticks_us();
         // Convert frame to suitable video formats
         if (ui_frame.pixel_format != PIXFMT_INVALID && !skip_transparent_ui) {
             if (ui_frame.pixel_format == blend_format) {
@@ -560,23 +581,45 @@ void* unicapture_run(void* data)
         uint64_t frame_released = getticks_us();
 
         if (got_frame) {
+            // Keep clock reads outside the status lock. Wait is pacing time and
+            // does not count against the work budget for a configured frame.
+            timing.wait_us += frame_wait - frame_start;
+            timing.video_us += video_acquired - frame_wait;
+            timing.blank_us += blank_checked - video_acquired;
+            timing.ui_us += frame_acquired - blank_checked;
+            timing.alpha_us += alpha_checked - frame_acquired;
+            timing.convert_us += frame_converted - alpha_checked;
+            timing.process_us += frame_processed - frame_converted;
+            timing.release_us += frame_released - frame_sent;
+            timing.ui_reads += need_ui_capture;
+            timing.over_budget += frame_released - frame_wait > frame_budget_us;
             send_us += frame_sent - frame_processed;
             framecounter += 1;
 
-            if (framecounter % 60 == 0) {
-                double fps = (60 * 1000000.0) / (getticks_us() - framecounter_start);
+            if (framecounter % sample_frames == 0) {
+                double fps = (sample_frames * 1000000.0) / (getticks_us() - framecounter_start);
+                timing.wait_us /= sample_frames;
+                timing.video_us /= sample_frames;
+                timing.blank_us /= sample_frames;
+                timing.ui_us /= sample_frames;
+                timing.alpha_us /= sample_frames;
+                timing.convert_us /= sample_frames;
+                timing.process_us /= sample_frames;
+                timing.release_us /= sample_frames;
                 pthread_mutex_lock(&this->vsync_lock);
                 this->metrics.framerate = fps;
-                this->metrics.video_read_fps = reads * fps / 60;
-                this->metrics.buffer_change_fps = changes * fps / 60;
-                this->metrics.send_average_us = send_us / 60.0;
-                this->metrics.delivery_count += 60;
+                this->metrics.timing = timing;
+                timing = (capture_timing_t){ 0 };
+                this->metrics.video_read_fps = reads * fps / sample_frames;
+                this->metrics.buffer_change_fps = changes * fps / sample_frames;
+                this->metrics.send_average_us = send_us / (double)sample_frames;
+                this->metrics.delivery_count += sample_frames;
                 this->metrics.video_reads += reads;
                 this->metrics.buffer_changes += changes;
                 reads = changes = 0;
                 send_us = 0;
                 pthread_mutex_unlock(&this->vsync_lock);
-                DBG("Framerate: %.6f FPS; timings - wait: %lldus, acquire: %lldus, convert: %lldus, process; %lldus, send: %lldus, release: %lldus",
+                DBG("Framerate: %.6f FPS; timings - wait: %" PRIu64 "us, acquire: %" PRIu64 "us, convert: %" PRIu64 "us, process: %" PRIu64 "us, send: %" PRIu64 "us, release: %" PRIu64 "us",
                     fps, frame_wait - frame_start, frame_acquired - frame_wait, frame_converted - frame_acquired, frame_processed - frame_converted, frame_sent - frame_processed, frame_released - frame_sent);
 
                 DBG("        UI: pixfmt: %d; %dx%d", ui_frame.pixel_format, ui_frame.width, ui_frame.height);

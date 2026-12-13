@@ -81,6 +81,12 @@ enum { UNICAPTURE_SKIPPED = 1 };
 typedef int (*unicapture_imagedata_callback_t)(void* data, int width, int height, uint8_t* rgb_data);
 typedef int (*unicapture_imagedata_nv12_callback_t)(void* data, int width, int height, uint8_t* y, uint8_t* uv, int stride_y, int stride_uv);
 
+// Averages cover the same 60 prepared frames as the capture FPS sample.
+typedef struct {
+    double wait_us, video_us, blank_us, ui_us, alpha_us, convert_us, process_us, release_us;
+    uint32_t ui_reads, over_budget;
+} capture_timing_t;
+
 typedef struct _unicapture_state {
     capture_backend_t* ui_capture;
     capture_backend_t* video_capture;
@@ -114,6 +120,7 @@ typedef struct _unicapture_state {
 
     struct {
         double framerate;
+        capture_timing_t timing;
         double video_read_fps, buffer_change_fps, send_average_us;
         uint32_t delivery_count, video_reads, buffer_changes;
         uint32_t restarts;
