@@ -80,6 +80,126 @@ static bool argb_has_nonzero_alpha(const frame_info_t* frame)
     return false;
 }
 
+// HAL_GAL surfaces are slow to read even with NEON. A single helper reads
+// the lower half while the capture thread checks the upper half. The owner
+// waits for completion before it can release the borrowed surface.
+typedef struct {
+    pthread_t thread;
+    pthread_mutex_t mutex;
+    pthread_cond_t changed;
+    bool started, unavailable, pending, stop, found;
+    frame_info_t lower;
+} alpha_scanner_t;
+
+static void scan_band(alpha_scanner_t* scanner, frame_info_t band)
+{
+    // Stop both readers quickly on the first visible menu or subtitle.
+    const int rows = 8;
+    for (int remaining = band.height; remaining > 0; remaining -= rows) {
+        if (__atomic_load_n(&scanner->found, __ATOMIC_RELAXED))
+            return;
+        band.height = remaining < rows ? remaining : rows;
+        if (argb_has_nonzero_alpha(&band)) {
+            __atomic_store_n(&scanner->found, true, __ATOMIC_RELAXED);
+            return;
+        }
+        if (remaining > rows)
+            band.planes[0].buffer += (size_t)rows * band.planes[0].stride;
+    }
+}
+
+static void* alpha_worker(void* arg)
+{
+    alpha_scanner_t* scanner = arg;
+    pthread_mutex_lock(&scanner->mutex);
+    for (;;) {
+        while (!scanner->pending && !scanner->stop)
+            pthread_cond_wait(&scanner->changed, &scanner->mutex);
+        if (scanner->stop)
+            break;
+        frame_info_t lower = scanner->lower;
+        pthread_mutex_unlock(&scanner->mutex);
+        scan_band(scanner, lower);
+        pthread_mutex_lock(&scanner->mutex);
+        scanner->pending = false;
+        pthread_cond_signal(&scanner->changed);
+    }
+    pthread_mutex_unlock(&scanner->mutex);
+    return NULL;
+}
+
+static void close_scanner(alpha_scanner_t* scanner)
+{
+    if (!scanner->started)
+        return;
+    pthread_mutex_lock(&scanner->mutex);
+    scanner->stop = true;
+    pthread_cond_signal(&scanner->changed);
+    pthread_mutex_unlock(&scanner->mutex);
+    pthread_join(scanner->thread, NULL);
+    pthread_cond_destroy(&scanner->changed);
+    pthread_mutex_destroy(&scanner->mutex);
+    *scanner = (alpha_scanner_t){ 0 };
+}
+
+static bool start_scanner(alpha_scanner_t* scanner)
+{
+    if (scanner->started || scanner->unavailable)
+        return scanner->started;
+    scanner->unavailable = true;
+    if (pthread_mutex_init(&scanner->mutex, NULL))
+        return false;
+    if (pthread_cond_init(&scanner->changed, NULL)) {
+        pthread_mutex_destroy(&scanner->mutex);
+        return false;
+    }
+    if (pthread_create(&scanner->thread, NULL, alpha_worker, scanner)) {
+        pthread_cond_destroy(&scanner->changed);
+        pthread_mutex_destroy(&scanner->mutex);
+        return false;
+    }
+    scanner->started = true;
+    scanner->unavailable = false;
+    return true;
+}
+
+static bool overlay_visible(alpha_scanner_t* scanner, const frame_info_t* frame)
+{
+    // Keep small surfaces and common opaque first rows on the calling thread.
+    if (!frame->planes[0].buffer || frame->width <= 0 || frame->height <= 0
+        || frame->width > frame->planes[0].stride / 4)
+        return true;
+    if (frame->height < 16 || (uint64_t)frame->width * frame->height < 320 * 180)
+        return argb_has_nonzero_alpha(frame);
+
+    frame_info_t top = *frame;
+    top.height = 1;
+    if (argb_has_nonzero_alpha(&top))
+        return true;
+    if (!start_scanner(scanner))
+        return argb_has_nonzero_alpha(frame);
+
+    const int split = frame->height / 2;
+    top.height = split - 1;
+    top.planes[0].buffer += top.planes[0].stride;
+    pthread_mutex_lock(&scanner->mutex);
+    scanner->lower = *frame;
+    scanner->lower.height -= split;
+    scanner->lower.planes[0].buffer += (size_t)split * frame->planes[0].stride;
+    __atomic_store_n(&scanner->found, false, __ATOMIC_RELAXED);
+    scanner->pending = true;
+    pthread_cond_signal(&scanner->changed);
+    pthread_mutex_unlock(&scanner->mutex);
+
+    scan_band(scanner, top);
+    pthread_mutex_lock(&scanner->mutex);
+    while (scanner->pending)
+        pthread_cond_wait(&scanner->changed, &scanner->mutex);
+    scanner->lower.planes[0].buffer = NULL;
+    pthread_mutex_unlock(&scanner->mutex);
+    return __atomic_load_n(&scanner->found, __ATOMIC_RELAXED);
+}
+
 // Returns true when an NV12 Y plane contains only black/near-black pixels (Y <= 20).
 static bool nv12_frame_is_blank(const frame_info_t* frame)
 {
@@ -275,6 +395,7 @@ void* unicapture_run(void* data)
     converter_init(&video_converter);
     converter_init(&final_converter);
 
+    alpha_scanner_t scanner = { 0 };
     uint32_t blank_video_streak = 0;
     const uint32_t UI_FALLBACK_BLANK_FRAMES = 5;
 
@@ -401,7 +522,7 @@ void* unicapture_run(void* data)
         // Skip UI conversion and blending when the ARGB UI overlay is completely transparent over video.
         bool skip_transparent_ui = (video_frame.pixel_format != PIXFMT_INVALID
             && ui_frame.pixel_format == PIXFMT_ARGB
-            && !argb_has_nonzero_alpha(&ui_frame));
+            && !overlay_visible(&scanner, &ui_frame));
 
         uint64_t alpha_checked = getticks_us();
         // Convert frame to suitable video formats
@@ -638,6 +759,7 @@ void* unicapture_run(void* data)
         video_capture->request_stop(video_capture->state);
     }
     pthread_join(this->vsync_thread, NULL);
+    close_scanner(&scanner);
 
     if (this->ui_capture_running) {
         DBG("Terminating UI capture...");

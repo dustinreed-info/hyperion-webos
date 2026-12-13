@@ -29,6 +29,36 @@ int main(void)
             }
         }
     }
+    // Force both bands, an odd split, padded rows, early exits and re-use.
+    enum { width = 321, height = 181, pitch = 4 * width + 5 };
+    uint8_t* pixels = malloc(pitch * height + 1);
+    assert(pixels);
+    memset(pixels, 255, pitch * height + 1);
+    frame_info_t f = { .pixel_format = PIXFMT_ARGB, .width = width, .height = height,
+        .planes = { { pixels + 1, pitch } } };
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
+            pixels[1 + y * pitch + x * 4 + 3] = 0;
+    alpha_scanner_t scanner = { 0 };
+    alpha_scanner_t serial = { .unavailable = true };
+    assert(!overlay_visible(&serial, &f));
+    assert(!overlay_visible(&scanner, &f) && scanner.started);
+    for (int y = 0; y < height; ++y) {
+        for (int col = 0; col < 3; ++col) {
+            int x = col == 0 ? 0 : col == 1 ? (y * 79) % width : width - 1;
+            uint8_t* alpha = pixels + 1 + y * pitch + x * 4 + 3;
+            *alpha = 1;
+            assert(overlay_visible(&scanner, &f));
+            *alpha = 0;
+            assert(!overlay_visible(&scanner, &f));
+            checks += 2;
+        }
+    }
+    close_scanner(&scanner);
+    assert(!overlay_visible(&scanner, &f));
+    close_scanner(&scanner);
+    close_scanner(&serial);
+    free(pixels);
     printf("PASS %u alpha checks on transparent, padded and one-code ARGB frames\n", checks);
     return 0;
 }

@@ -20,3 +20,9 @@ CC=arm-webos-linux-gnueabi-gcc bash tests/alpha.sh /path/to/build /tmp/test-alph
 python3 tests/test_piccap_host.py
 bash tests/frame_transport.sh /path/to/build
 ```
+
+## Parallel transparency scan
+
+On surfaces of at least 320 × 180 pixels by area and at least 16 rows, the capture thread checks the first row, then shares the remaining rows with one persistent helper. Both check the same borrowed surface. Each reader stops within eight rows after the other detects a visible pixel. Only the capture thread acquires and releases surfaces. If the helper cannot start, the original single-thread check still examines every active pixel.
+
+On one LG C1, 16 alternating comparisons of the same transparent 640 × 360 HAL_GAL surface measured a median of 26.56 ms with the serial NEON scan and 15.69 ms with two readers. This isolates the scan and excludes acquisition, transmission and tick waits. Compare whole-service throughput separately. The synthetic test also covers both halves, padded and odd rows, worker reuse, shutdown, restart and the serial fallback.
