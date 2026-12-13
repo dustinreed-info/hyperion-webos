@@ -80,31 +80,34 @@ static bool argb_has_nonzero_alpha(const frame_info_t* frame)
     return false;
 }
 
-// HAL_GAL surfaces are slow to read even with NEON. A single helper reads
-// the lower half while the capture thread checks the upper half. The owner
-// waits for completion before it can release the borrowed surface.
+// With uncached UI surfaces the slowest reader determines the frame time.
+// Hand out short runs of complete rows. The caller takes work immediately
+// and can finish on its own if a helper hasn't started running yet.
+enum { MAX_ALPHA_HELPERS = 2 };
 typedef struct {
-    pthread_t thread;
+    pthread_t threads[MAX_ALPHA_HELPERS];
     pthread_mutex_t mutex;
-    pthread_cond_t changed;
-    bool started, unavailable, pending, stop, found;
-    frame_info_t lower;
+    pthread_cond_t ready, idle;
+    bool unavailable, stop, found;
+    unsigned started, active, next_row;
+    const frame_info_t* frame;
 } alpha_scanner_t;
 
-static void scan_band(alpha_scanner_t* scanner, frame_info_t band)
+static void check_rows(alpha_scanner_t* scanner, const frame_info_t* frame)
 {
-    // Stop both readers quickly on the first visible menu or subtitle.
-    const int rows = 8;
-    for (int remaining = band.height; remaining > 0; remaining -= rows) {
-        if (__atomic_load_n(&scanner->found, __ATOMIC_RELAXED))
-            return;
+    const unsigned rows = 4;
+    frame_info_t band = *frame;
+    while (!__atomic_load_n(&scanner->found, __ATOMIC_RELAXED)) {
+        const unsigned first = __atomic_fetch_add(&scanner->next_row, rows, __ATOMIC_RELAXED);
+        if (first >= (unsigned)frame->height)
+            break;
+        const unsigned remaining = frame->height - first;
         band.height = remaining < rows ? remaining : rows;
+        band.planes[0].buffer = frame->planes[0].buffer + (size_t)first * frame->planes[0].stride;
         if (argb_has_nonzero_alpha(&band)) {
             __atomic_store_n(&scanner->found, true, __ATOMIC_RELAXED);
-            return;
+            break;
         }
-        if (remaining > rows)
-            band.planes[0].buffer += (size_t)rows * band.planes[0].stride;
     }
 }
 
@@ -112,17 +115,20 @@ static void* alpha_worker(void* arg)
 {
     alpha_scanner_t* scanner = arg;
     pthread_mutex_lock(&scanner->mutex);
-    for (;;) {
-        while (!scanner->pending && !scanner->stop)
-            pthread_cond_wait(&scanner->changed, &scanner->mutex);
-        if (scanner->stop)
-            break;
-        frame_info_t lower = scanner->lower;
+    while (!scanner->stop) {
+        const frame_info_t* frame = scanner->frame;
+        if (!frame || __atomic_load_n(&scanner->found, __ATOMIC_RELAXED)
+            || __atomic_load_n(&scanner->next_row, __ATOMIC_RELAXED) >= (unsigned)frame->height) {
+            pthread_cond_wait(&scanner->ready, &scanner->mutex);
+            continue;
+        }
+
+        ++scanner->active;
         pthread_mutex_unlock(&scanner->mutex);
-        scan_band(scanner, lower);
+        check_rows(scanner, frame);
         pthread_mutex_lock(&scanner->mutex);
-        scanner->pending = false;
-        pthread_cond_signal(&scanner->changed);
+        if (--scanner->active == 0)
+            pthread_cond_signal(&scanner->idle);
     }
     pthread_mutex_unlock(&scanner->mutex);
     return NULL;
@@ -134,10 +140,12 @@ static void close_scanner(alpha_scanner_t* scanner)
         return;
     pthread_mutex_lock(&scanner->mutex);
     scanner->stop = true;
-    pthread_cond_signal(&scanner->changed);
+    pthread_cond_broadcast(&scanner->ready);
     pthread_mutex_unlock(&scanner->mutex);
-    pthread_join(scanner->thread, NULL);
-    pthread_cond_destroy(&scanner->changed);
+    for (unsigned i = 0; i < scanner->started; ++i)
+        pthread_join(scanner->threads[i], NULL);
+    pthread_cond_destroy(&scanner->idle);
+    pthread_cond_destroy(&scanner->ready);
     pthread_mutex_destroy(&scanner->mutex);
     *scanner = (alpha_scanner_t){ 0 };
 }
@@ -145,57 +153,69 @@ static void close_scanner(alpha_scanner_t* scanner)
 static bool start_scanner(alpha_scanner_t* scanner)
 {
     if (scanner->started || scanner->unavailable)
-        return scanner->started;
+        return scanner->started != 0;
     scanner->unavailable = true;
+    // Limit scans to three readers on four-core TVs to leave room for other services.
+    // Keep the two-reader path for smaller TVs or unknown CPU counts.
+    const long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    if (cores == 1)
+        return false;
+    const unsigned target = cores >= 4 ? MAX_ALPHA_HELPERS : 1;
     if (pthread_mutex_init(&scanner->mutex, NULL))
         return false;
-    if (pthread_cond_init(&scanner->changed, NULL)) {
+    if (pthread_cond_init(&scanner->ready, NULL)) {
         pthread_mutex_destroy(&scanner->mutex);
         return false;
     }
-    if (pthread_create(&scanner->thread, NULL, alpha_worker, scanner)) {
-        pthread_cond_destroy(&scanner->changed);
+    if (pthread_cond_init(&scanner->idle, NULL)) {
+        pthread_cond_destroy(&scanner->ready);
         pthread_mutex_destroy(&scanner->mutex);
         return false;
     }
-    scanner->started = true;
+    while (scanner->started < target) {
+        if (pthread_create(&scanner->threads[scanner->started], NULL, alpha_worker, scanner))
+            break;
+        ++scanner->started;
+    }
+    if (!scanner->started) {
+        pthread_cond_destroy(&scanner->idle);
+        pthread_cond_destroy(&scanner->ready);
+        pthread_mutex_destroy(&scanner->mutex);
+        return false;
+    }
     scanner->unavailable = false;
     return true;
 }
 
 static bool overlay_visible(alpha_scanner_t* scanner, const frame_info_t* frame)
 {
-    // Keep small surfaces and common opaque first rows on the calling thread.
     if (!frame->planes[0].buffer || frame->width <= 0 || frame->height <= 0
         || frame->width > frame->planes[0].stride / 4)
         return true;
     if (frame->height < 16 || (uint64_t)frame->width * frame->height < 320 * 180)
         return argb_has_nonzero_alpha(frame);
 
-    frame_info_t top = *frame;
-    top.height = 1;
-    if (argb_has_nonzero_alpha(&top))
+    frame_info_t first = *frame;
+    first.height = 1;
+    if (argb_has_nonzero_alpha(&first))
         return true;
     if (!start_scanner(scanner))
         return argb_has_nonzero_alpha(frame);
 
-    const int split = frame->height / 2;
-    top.height = split - 1;
-    top.planes[0].buffer += top.planes[0].stride;
     pthread_mutex_lock(&scanner->mutex);
-    scanner->lower = *frame;
-    scanner->lower.height -= split;
-    scanner->lower.planes[0].buffer += (size_t)split * frame->planes[0].stride;
+    scanner->frame = frame;
     __atomic_store_n(&scanner->found, false, __ATOMIC_RELAXED);
-    scanner->pending = true;
-    pthread_cond_signal(&scanner->changed);
+    __atomic_store_n(&scanner->next_row, 1, __ATOMIC_RELAXED);
+    pthread_cond_broadcast(&scanner->ready);
     pthread_mutex_unlock(&scanner->mutex);
 
-    scan_band(scanner, top);
+    check_rows(scanner, frame);
+    // Close admission before waiting. Only helpers that borrowed this exact
+    // surface can delay the capture thread. No pointers outlive the call.
     pthread_mutex_lock(&scanner->mutex);
-    while (scanner->pending)
-        pthread_cond_wait(&scanner->changed, &scanner->mutex);
-    scanner->lower.planes[0].buffer = NULL;
+    scanner->frame = NULL;
+    while (scanner->active)
+        pthread_cond_wait(&scanner->idle, &scanner->mutex);
     pthread_mutex_unlock(&scanner->mutex);
     return __atomic_load_n(&scanner->found, __ATOMIC_RELAXED);
 }
