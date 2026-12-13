@@ -520,9 +520,8 @@ void* unicapture_run(void* data)
         pixel_format_t blend_format = (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB) ? PIXFMT_ARGB : PIXFMT_YUV420_SEMI_PLANAR;
 
         // Skip UI conversion and blending when the ARGB UI overlay is completely transparent over video.
-        bool skip_transparent_ui = (video_frame.pixel_format != PIXFMT_INVALID
-            && ui_frame.pixel_format == PIXFMT_ARGB
-            && !overlay_visible(&scanner, &ui_frame));
+        const bool check_alpha = video_frame.pixel_format != PIXFMT_INVALID && ui_frame.pixel_format == PIXFMT_ARGB;
+        const bool skip_transparent_ui = check_alpha && !overlay_visible(&scanner, &ui_frame);
 
         uint64_t alpha_checked = getticks_us();
         // Convert frame to suitable video formats
@@ -713,12 +712,15 @@ void* unicapture_run(void* data)
             timing.process_us += frame_processed - frame_converted;
             timing.release_us += frame_released - frame_sent;
             timing.ui_reads += need_ui_capture;
+            timing.alpha_checks += check_alpha;
+            timing.transparent += skip_transparent_ui;
             timing.over_budget += frame_released - frame_wait > frame_budget_us;
             send_us += frame_sent - frame_processed;
             framecounter += 1;
 
             if (framecounter % sample_frames == 0) {
                 double fps = (sample_frames * 1000000.0) / (getticks_us() - framecounter_start);
+                timing.budget_us = (uint32_t)frame_budget_us;
                 timing.wait_us /= sample_frames;
                 timing.video_us /= sample_frames;
                 timing.blank_us /= sample_frames;

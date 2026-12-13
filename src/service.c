@@ -391,6 +391,9 @@ bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
     jobject_set(jobj, j_cstr_to_buffer("processAverageUs"), jnumber_create_f64(timing.process_us));
     jobject_set(jobj, j_cstr_to_buffer("releaseAverageUs"), jnumber_create_f64(timing.release_us));
     jobject_set(jobj, j_cstr_to_buffer("uiReadsLast60"), jnumber_create_f64(timing.ui_reads));
+    jobject_set(jobj, j_cstr_to_buffer("alphaChecksLast60"), jnumber_create_f64(timing.alpha_checks));
+    jobject_set(jobj, j_cstr_to_buffer("transparentLast60"), jnumber_create_f64(timing.transparent));
+    jobject_set(jobj, j_cstr_to_buffer("frameBudgetUs"), jnumber_create_f64(timing.budget_us));
     jobject_set(jobj, j_cstr_to_buffer("overBudgetLast60"), jnumber_create_f64(timing.over_budget));
     jobject_set(jobj, j_cstr_to_buffer("deliveries"), jnumber_create_f64(deliveries));
     jobject_set(jobj, j_cstr_to_buffer("videoReads"), jnumber_create_f64(reads));

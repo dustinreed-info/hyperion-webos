@@ -102,6 +102,21 @@ static int restart_term(void* p) {
   return 0;
 }
 static int acquire_stub(void* p, frame_info_t* f) {return -1;}
+static int video_count;
+static int sample_video(void* p, frame_info_t* f) {
+  static uint8_t luma[320*180], chroma[320*90];
+  luma[0] = video_count++ < 60 ? 0 : 128;
+  *f = (frame_info_t){.pixel_format=PIXFMT_YUV420_SEMI_PLANAR, .width=320, .height=180,
+                       .planes={{luma,320},{chroma,320}}};
+  return 0;
+}
+static int sample_ui(void* p, frame_info_t* f) {
+  static uint8_t clear[320*180*4];
+  *f = (frame_info_t){.pixel_format=PIXFMT_ARGB, .width=320, .height=180, .planes={{clear,1280}}};
+  return 0;
+}
+static int sample_wait(void* p) {usleep(3000);return 0;}
+static int sample_release(void* p, frame_info_t* f) {return 0;}
 static int wait_stub(void* p) {atomic_store(&active,1);usleep(150000);atomic_store(&active,0);return 0;}
 static int term_stub(void* p) {atomic_store(&terminatedWhileWaiting,atomic_load(&active));return 0;}
 int main(void){
@@ -141,6 +156,34 @@ int main(void){
   if (unicapture_stop(&u) || atomic_load(&overlaps) || u.metrics.restarts!=1) return 7;
   if (atomic_load(&starts)!=2 || atomic_load(&stopped)!=2) return 8;
   puts("PASS restart after -99 waits for the capture owner and joins both workers");
+
+  // First window enters UI fallback on blank frame five. The second window
+  // contains active video and should reset all three UI counters.
+  capture_backend_t video={.start=start_stub,.acquire_frame=sample_video,.release_frame=sample_release,
+                           .wait=sample_wait,.terminate=term_stub};
+  capture_backend_t ui=video;
+  ui.acquire_frame=sample_ui;
+  u.video_capture=&video;
+  u.ui_capture=&ui;
+  u.ui_fallback=true;
+  u.fps=60;
+  u.target_format=PIXFMT_YUV420_SEMI_PLANAR;
+  if (unicapture_start(&u)) return 17;
+  unsigned windows=0;
+  for (int i=0;i<2500 && windows<2;++i) {
+    usleep(1000);
+    pthread_mutex_lock(&u.vsync_lock);
+    capture_timing_t t=u.metrics.timing;
+    const unsigned count=u.metrics.delivery_count;
+    pthread_mutex_unlock(&u.vsync_lock);
+    if (count <= 60*windows) continue;
+    unsigned expected=windows ? 0 : 56;
+    if (count != 60*(windows+1) || t.ui_reads != expected || t.alpha_checks != expected
+        || t.transparent != expected || t.budget_us != 16666 || t.over_budget>60) return 18;
+    ++windows;
+  }
+  if (unicapture_stop(&u) || windows!=2) return 19;
+  puts("PASS frame budget, blank fallback, alpha counts and active video reset");
   return 0;
 }
 """)

@@ -84,7 +84,7 @@ typedef int (*unicapture_imagedata_nv12_callback_t)(void* data, int width, int h
 // Averages cover the same 60 prepared frames as the capture FPS sample.
 typedef struct {
     double wait_us, video_us, blank_us, ui_us, alpha_us, convert_us, process_us, release_us;
-    uint32_t ui_reads, over_budget;
+    uint32_t ui_reads, alpha_checks, transparent, over_budget, budget_us;
 } capture_timing_t;
 
 typedef struct _unicapture_state {
