@@ -157,7 +157,7 @@ int converter_run(converter_t* this, frame_info_t* input, frame_info_t* output, 
         output->planes[1].stride = output->width;
         output->pixel_format = PIXFMT_YUV420_SEMI_PLANAR;
 
-        ARGBToNV12(input->planes[0].buffer,
+        return ARGBToNV12(input->planes[0].buffer,
             input->planes[0].stride,
             output->planes[0].buffer,
             output->planes[0].stride,
@@ -165,7 +165,6 @@ int converter_run(converter_t* this, frame_info_t* input, frame_info_t* output, 
             output->planes[1].stride,
             output->width,
             output->height);
-        return 0;
     }
     if (target_format == PIXFMT_RGB && input->pixel_format == PIXFMT_ARGB) {
         if (converter_reserve(this, 0, input->width * input->height * 3) != 0) {

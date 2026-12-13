@@ -80,6 +80,29 @@ static bool argb_has_nonzero_alpha(const frame_info_t* frame)
     return false;
 }
 
+// HAL_GAL memory is expensive to read on the C1. Read one complete
+// 64-byte burst at a time into ordinary RAM before libyuv revisits it for
+// luma, chroma and alpha. Keep the tail within the visible part of each row.
+static void cache_row(uint8_t* dst, const uint8_t* src, size_t bytes)
+{
+#if defined(__arm__) && defined(__ARM_NEON)
+    if ((((uintptr_t)src | (uintptr_t)dst) & 3) == 0) {
+        // VLD1 and VLD4 split these mapped reads into smaller transactions.
+        // VFP load-multiple needs word alignment and eight D registers.
+        while (bytes >= 64) {
+            __asm__ volatile("vldmia %0!, {d0-d7}\n\t"
+                             "vstmia %1!, {d0-d7}"
+                : "+&r"(src), "+&r"(dst)
+                :
+                : "memory", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7");
+            bytes -= 64;
+        }
+    }
+#endif
+    if (bytes)
+        memcpy(dst, src, bytes);
+}
+
 // With uncached UI surfaces the slowest reader determines the frame time.
 // Hand out short runs of complete rows. The caller takes work immediately
 // and can finish on its own if a helper hasn't started running yet.
@@ -89,7 +112,8 @@ typedef struct {
     pthread_mutex_t mutex;
     pthread_cond_t ready, idle;
     bool unavailable, stop, found;
-    unsigned started, active, next_row;
+    unsigned started, active, next_row, limit;
+    uint8_t* copy;
     const frame_info_t* frame;
 } alpha_scanner_t;
 
@@ -104,7 +128,12 @@ static void check_rows(alpha_scanner_t* scanner, const frame_info_t* frame)
         const unsigned remaining = frame->height - first;
         band.height = remaining < rows ? remaining : rows;
         band.planes[0].buffer = frame->planes[0].buffer + (size_t)first * frame->planes[0].stride;
-        if (argb_has_nonzero_alpha(&band)) {
+        if (scanner->copy) {
+            const size_t pitch = (size_t)frame->width * 4;
+            for (int y = 0; y < band.height; ++y)
+                cache_row(scanner->copy + (first + y) * pitch,
+                    band.planes[0].buffer + (size_t)y * band.planes[0].stride, pitch);
+        } else if (argb_has_nonzero_alpha(&band)) {
             __atomic_store_n(&scanner->found, true, __ATOMIC_RELAXED);
             break;
         }
@@ -117,7 +146,7 @@ static void* alpha_worker(void* arg)
     pthread_mutex_lock(&scanner->mutex);
     while (!scanner->stop) {
         const frame_info_t* frame = scanner->frame;
-        if (!frame || __atomic_load_n(&scanner->found, __ATOMIC_RELAXED)
+        if (!frame || scanner->active >= scanner->limit || __atomic_load_n(&scanner->found, __ATOMIC_RELAXED)
             || __atomic_load_n(&scanner->next_row, __ATOMIC_RELAXED) >= (unsigned)frame->height) {
             pthread_cond_wait(&scanner->ready, &scanner->mutex);
             continue;
@@ -187,6 +216,29 @@ static bool start_scanner(alpha_scanner_t* scanner)
     return true;
 }
 
+static bool share_rows(alpha_scanner_t* scanner, const frame_info_t* frame, uint8_t* copy, unsigned limit)
+{
+    pthread_mutex_lock(&scanner->mutex);
+    scanner->frame = frame;
+    scanner->copy = copy;
+    scanner->limit = limit;
+    __atomic_store_n(&scanner->found, false, __ATOMIC_RELAXED);
+    __atomic_store_n(&scanner->next_row, copy ? 0 : 1, __ATOMIC_RELAXED);
+    pthread_cond_broadcast(&scanner->ready);
+    pthread_mutex_unlock(&scanner->mutex);
+
+    check_rows(scanner, frame);
+    // Close admission before waiting. Only helpers that borrowed this exact
+    // surface can delay the capture thread. No pointers outlive the call.
+    pthread_mutex_lock(&scanner->mutex);
+    scanner->frame = NULL;
+    while (scanner->active)
+        pthread_cond_wait(&scanner->idle, &scanner->mutex);
+    scanner->copy = NULL;
+    pthread_mutex_unlock(&scanner->mutex);
+    return __atomic_load_n(&scanner->found, __ATOMIC_RELAXED);
+}
+
 static bool overlay_visible(alpha_scanner_t* scanner, const frame_info_t* frame)
 {
     if (!frame->planes[0].buffer || frame->width <= 0 || frame->height <= 0
@@ -202,22 +254,35 @@ static bool overlay_visible(alpha_scanner_t* scanner, const frame_info_t* frame)
     if (!start_scanner(scanner))
         return argb_has_nonzero_alpha(frame);
 
-    pthread_mutex_lock(&scanner->mutex);
-    scanner->frame = frame;
-    __atomic_store_n(&scanner->found, false, __ATOMIC_RELAXED);
-    __atomic_store_n(&scanner->next_row, 1, __ATOMIC_RELAXED);
-    pthread_cond_broadcast(&scanner->ready);
-    pthread_mutex_unlock(&scanner->mutex);
+    return share_rows(scanner, frame, NULL, MAX_ALPHA_HELPERS);
+}
 
-    check_rows(scanner, frame);
-    // Close admission before waiting. Only helpers that borrowed this exact
-    // surface can delay the capture thread. No pointers outlive the call.
-    pthread_mutex_lock(&scanner->mutex);
-    scanner->frame = NULL;
-    while (scanner->active)
-        pthread_cond_wait(&scanner->idle, &scanner->mutex);
-    pthread_mutex_unlock(&scanner->mutex);
-    return __atomic_load_n(&scanner->found, __ATOMIC_RELAXED);
+// Keep the backend's frame unchanged for release_frame. A cached view is
+// valid until the next capture and includes every pixel, even with no video.
+static bool cache_overlay(alpha_scanner_t* scanner, const frame_info_t* frame,
+    frame_info_t* view, uint8_t** memory, size_t* capacity)
+{
+    if (!frame->planes[0].buffer || frame->pixel_format != PIXFMT_ARGB
+        || frame->height <= 0 || frame->width <= 0 || frame->width > frame->planes[0].stride / 4)
+        return false;
+    const size_t pitch = (size_t)frame->width * 4;
+    if ((size_t)frame->height > SIZE_MAX / (size_t)frame->planes[0].stride
+        || reserve_buffer(memory, capacity, pitch * frame->height))
+        return false;
+
+    // A second helper saves little time on a 360p burst copy. Reserve it
+    // for larger surfaces. Small copies avoid the worker wakeup entirely.
+    const size_t pixels = (size_t)frame->width * frame->height;
+    if (pixels > 320 * 180 && frame->height >= 16 && start_scanner(scanner)) {
+        share_rows(scanner, frame, *memory, pixels > 640 * 360 ? MAX_ALPHA_HELPERS : 1);
+    } else {
+        for (int y = 0; y < frame->height; ++y)
+            cache_row(*memory + y * pitch, frame->planes[0].buffer + (size_t)y * frame->planes[0].stride, pitch);
+    }
+    *view = *frame;
+    view->planes[0].buffer = *memory;
+    view->planes[0].stride = (int)pitch;
+    return true;
 }
 
 // Returns true when an NV12 Y plane contains only black/near-black pixels (Y <= 20).
@@ -416,6 +481,13 @@ void* unicapture_run(void* data)
     converter_init(&final_converter);
 
     alpha_scanner_t scanner = { 0 };
+#if defined(__arm__) && defined(__ARM_NEON)
+    const bool cache_mapped_ui = true;
+#else
+    const bool cache_mapped_ui = false;
+#endif
+    uint8_t* ui_cache = NULL;
+    size_t ui_cache_size = 0;
     uint32_t blank_video_streak = 0;
     const uint32_t UI_FALLBACK_BLANK_FRAMES = 5;
 
@@ -539,17 +611,20 @@ void* unicapture_run(void* data)
         pixel_format_t target_format = this->target_format;
         pixel_format_t blend_format = (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB) ? PIXFMT_ARGB : PIXFMT_YUV420_SEMI_PLANAR;
 
+        frame_info_t view = ui_frame;
+        const bool cached = cache_mapped_ui && cache_overlay(&scanner, &ui_frame, &view, &ui_cache, &ui_cache_size);
         // Skip UI conversion and blending when the ARGB UI overlay is completely transparent over video.
         const bool check_alpha = video_frame.pixel_format != PIXFMT_INVALID && ui_frame.pixel_format == PIXFMT_ARGB;
-        const bool skip_transparent_ui = check_alpha && !overlay_visible(&scanner, &ui_frame);
+        const bool skip_transparent_ui = check_alpha
+            && !(cached ? argb_has_nonzero_alpha(&view) : overlay_visible(&scanner, &view));
 
         uint64_t alpha_checked = getticks_us();
         // Convert frame to suitable video formats
         if (ui_frame.pixel_format != PIXFMT_INVALID && !skip_transparent_ui) {
             if (ui_frame.pixel_format == blend_format) {
-                borrow_frame(&ui_frame_converted, &ui_frame);
-            } else {
-                converter_run(&ui_converter, &ui_frame, &ui_frame_converted, blend_format);
+                borrow_frame(&ui_frame_converted, &view);
+            } else if (converter_run(&ui_converter, &view, &ui_frame_converted, blend_format) != 0) {
+                ui_frame_converted.pixel_format = PIXFMT_INVALID;
             }
         }
 
@@ -613,8 +688,8 @@ void* unicapture_run(void* data)
                     blended_frame.width = width;
                     blended_frame.pixel_format = PIXFMT_YUV420_SEMI_PLANAR;
 
-                    ARGBExtractAlpha(ui_frame.planes[0].buffer,
-                        ui_frame.planes[0].stride,
+                    ARGBExtractAlpha(view.planes[0].buffer,
+                        view.planes[0].stride,
                         blend_alpha_y,
                         width,
                         width,
@@ -782,6 +857,7 @@ void* unicapture_run(void* data)
     }
     pthread_join(this->vsync_thread, NULL);
     close_scanner(&scanner);
+    free(ui_cache);
 
     if (this->ui_capture_running) {
         DBG("Terminating UI capture...");

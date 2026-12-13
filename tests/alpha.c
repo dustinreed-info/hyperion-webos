@@ -23,6 +23,42 @@ static int test_create(pthread_t* id, const pthread_attr_t* attr, void* (*start)
 #undef pthread_create
 #undef sysconf
 
+static void test_cache(void)
+{
+    alpha_scanner_t scanner = { 0 };
+    allowed_threads = 2;
+    online_cpus = 4;
+    uint8_t* cache = NULL;
+    size_t capacity = 0;
+    const int widths[] = { 1, 15, 16, 17, 641, 321, 640, 65, 641, 320 };
+    for (int trial = 0; trial < 50; ++trial) {
+        const int width = widths[trial % 10];
+        const int height = trial % 5 == 1 ? 181 : 361;
+        const int pitch = 4 * width + (trial % 3 == 0 ? 5 : 8);
+        uint8_t* data = malloc(pitch * height + 1);
+        assert(data);
+        uint8_t* pixels = data + (trial % 4 == 1);
+        for (int i = 0; i < pitch * height; ++i)
+            pixels[i] = (uint8_t)(i * 41 + i / 251 + trial);
+        frame_info_t frame = { .pixel_format = PIXFMT_ARGB, .width = width, .height = height,
+            .planes = { { pixels, pitch } } };
+        frame_info_t view;
+        assert(cache_overlay(&scanner, &frame, &view, &cache, &capacity));
+        assert(!scanner.active && !scanner.frame && !scanner.copy);
+        assert(frame.planes[0].buffer == pixels && frame.planes[0].stride == pitch);
+        assert(view.planes[0].buffer == cache && view.planes[0].stride == width * 4);
+        for (int y = 0; y < height; ++y)
+            assert(!memcmp(cache + y * width * 4, pixels + y * pitch, width * 4));
+        memset(pixels, 0, pitch * height);
+        assert(!overlay_visible(&scanner, &frame));
+        frame.planes[0].stride = 4 * width - 1;
+        assert(!cache_overlay(&scanner, &frame, &view, &cache, &capacity));
+        free(data);
+    }
+    close_scanner(&scanner);
+    free(cache);
+}
+
 int main(void)
 {
     unsigned checks = 0;
@@ -98,6 +134,7 @@ int main(void)
     }
     close_scanner(&serial);
     free(pixels);
+    test_cache();
     printf("PASS %u alpha checks on transparent, padded and one-code ARGB frames\n", checks);
     return 0;
 }
