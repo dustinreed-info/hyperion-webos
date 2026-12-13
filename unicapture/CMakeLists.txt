@@ -38,4 +38,9 @@ add_library(vtcapture_backend SHARED
 target_include_directories(vtcapture_backend PRIVATE ${UNICAPTURE_INCLUDE_DIRS} backends)
 target_link_libraries(vtcapture_backend vtcapture)
 
+# PicCap packages the build-tree modules directly. The SDK libraries are
+# link-time stubs. Resolve the TV's native libraries through its loader.
+set_target_properties(gm_backend dile_vt_backend halgal_backend vtcapture_backend
+    PROPERTIES SKIP_BUILD_RPATH ON)
+
 add_dependencies(unicapture gm_backend dile_vt_backend halgal_backend vtcapture_backend)
