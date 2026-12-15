@@ -233,6 +233,9 @@ typedef enum { PIXFMT_INVALID = 0, PIXFMT_ARGB, PIXFMT_YUV420_SEMI_PLANAR } pixe
 typedef struct { uint8_t* buffer; int stride; } plane_info_t;
 typedef struct { pixel_format_t pixel_format; int width; int height; plane_info_t planes[MAX_PLANES]; } frame_info_t;
 #include <pthread.h>
+#define QUIRK_ALTERNATIVE_DUMP_LOCATION 0x4
+#define QUIRK_ALTERNATIVE_DUMP_LOCATION_2 0x8
+#define QUIRK_VTCAPTURE_FORCE_CAPTURE 0x100
 typedef enum { RANGE_UNKNOWN = -1, SDR, HDR10, DOLBYVISION, HLG } DynamicRange;
 typedef struct {
     pthread_mutex_t rpc_sync_lock;
@@ -245,6 +248,8 @@ typedef struct {
         extract(rpc_src, "static int parse_http_url("),
         extract(rpc_src, "static bool header_has_chunked_encoding("),
         extract(rpc_src, "static int decode_chunked_body("),
+        extract(svc_src, "static bool is_vtcapture_backend_name("),
+        extract(svc_src, "static int effective_video_quirks("),
         extract(svc_src, "static bool update_dynamic_range("),
         extract(svc_src, "static bool is_game_picture_mode("),
         extract(svc_src, "static int oled_backlight_to_scale_pct("),
@@ -282,7 +287,21 @@ int main(void)
     assert(get_dynamic_range("HLG") == HLG);
     assert(get_dynamic_range("DolbyVision") == DOLBYVISION);
     assert(get_dynamic_range("dolbyHdr") == DOLBYVISION);
-    printf("PASS get_dynamic_range recognizes SDR, HDR10, HLG, and DolbyVision cleanly\n");
+    assert(is_vtcapture_backend_name("libvtcapture_backend.so"));
+    assert(!is_vtcapture_backend_name("libdile_vt_backend.so"));
+    assert(!is_vtcapture_backend_name(NULL));
+    // vtcapture SCALER_OUTPUT/SCALER_INPUT fall back to DISPLAY_OUTPUT only in Dolby Vision
+    assert(effective_video_quirks(0x4, true, false, true, DOLBYVISION) == 0);
+    assert(effective_video_quirks(0x8, true, false, true, DOLBYVISION) == 0);
+    assert(effective_video_quirks(0x104, true, false, true, DOLBYVISION) == 0x100);
+    assert(effective_video_quirks(0x4, true, false, true, HDR10) == 0x4);
+    assert(effective_video_quirks(0x4, true, false, true, SDR) == 0x4);
+    assert(effective_video_quirks(0x4, true, false, true, HLG) == 0x4);
+    assert(effective_video_quirks(0x4, true, false, false, DOLBYVISION) == 0x4);
+    assert(effective_video_quirks(0x4, true, true, true, DOLBYVISION) == 0x4);
+    assert(effective_video_quirks(0x4, false, false, true, DOLBYVISION) == 0x4);
+    assert(effective_video_quirks(0, true, false, true, DOLBYVISION) == 0);
+    printf("PASS get_dynamic_range and Dolby Vision vtcapture quirk fallback work cleanly\n");
 
     // 2. Game picture mode & LG OLED backlight -> scaleOutput mapping
     assert(is_game_picture_mode("game"));

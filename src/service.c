@@ -3,6 +3,7 @@
 #include "json_rpc_client.h"
 #include "log.h"
 #include "pthread.h"
+#include "quirks.h"
 #include "settings.h"
 #include "unicapture.h"
 #include "version.h"
@@ -23,6 +24,94 @@
 extern bool LSRegisterPubPriv(const char* name, LSHandle** sh,
     bool public_bus,
     LSError* lserror) __attribute__((weak));
+
+static bool is_vtcapture_backend_name(const char* name)
+{
+    return name != NULL && strstr(name, "vtcapture") != NULL;
+}
+
+static int effective_video_quirks(int configured_quirks, bool is_vtcapture, bool no_hdr, bool has_hdr, int desired_hdr)
+{
+    // On webOS vtcapture, SCALER_OUTPUT (0x4) and SCALER_INPUT (0x8) tap
+    // before the Dolby Vision composer and corrupt Dolby Vision frames.
+    // Fall back to DISPLAY_OUTPUT while Dolby Vision is active, while
+    // preserving unrelated flags such as QUIRK_VTCAPTURE_FORCE_CAPTURE.
+    if (is_vtcapture && !no_hdr && has_hdr && desired_hdr == DOLBYVISION) {
+        return configured_quirks & ~(QUIRK_ALTERNATIVE_DUMP_LOCATION | QUIRK_ALTERNATIVE_DUMP_LOCATION_2);
+    }
+    return configured_quirks;
+}
+
+static void service_snapshot_hdr_state(service_t* service, bool* has_hdr, int* desired_hdr)
+{
+    *has_hdr = false;
+    *desired_hdr = SDR;
+    if (!service || !service->rpc_sync_lock_initialized) {
+        return;
+    }
+    pthread_mutex_lock(&service->rpc_sync_lock);
+    *has_hdr = service->has_desired_hdr;
+    *desired_hdr = service->desired_hdr;
+    pthread_mutex_unlock(&service->rpc_sync_lock);
+}
+
+static int service_sync_video_quirks(service_t* service)
+{
+    if (!service || !service->settings || !service->video_backend_initialized
+        || !is_vtcapture_backend_name(service->video_backend.name)) {
+        return 0;
+    }
+
+    bool has_hdr = false;
+    int desired_hdr = SDR;
+    service_snapshot_hdr_state(service, &has_hdr, &desired_hdr);
+
+    int target_quirks = effective_video_quirks(service->settings->quirks, true,
+        service->settings->no_hdr, has_hdr, desired_hdr);
+    if (target_quirks == service->active_video_quirks) {
+        return 0;
+    }
+
+    INFO("Switching vtcapture quirks %d -> %d for dynamic range %d",
+        service->active_video_quirks, target_quirks, desired_hdr);
+
+    const bool was_running = service->running;
+    if (was_running) {
+        unicapture_stop(&service->unicapture);
+    }
+
+    if (service->video_backend.cleanup && service->video_backend.state) {
+        service->video_backend.cleanup(service->video_backend.state);
+        service->video_backend.state = NULL;
+    }
+
+    cap_backend_config_t config;
+    config.resolution_width = service->settings->width;
+    config.resolution_height = service->settings->height;
+    config.fps = service->settings->fps;
+    config.quirks = target_quirks;
+
+    if (!service->video_backend.init
+        || service->video_backend.init(&config, &service->video_backend.state) != 0) {
+        ERR("Failed to reinitialize %s with quirks %d", service->video_backend.name, target_quirks);
+        service->video_backend_initialized = false;
+        service->unicapture.video_capture = NULL;
+        if (was_running && unicapture_start(&service->unicapture) != 0) {
+            service_stop(service);
+        }
+        return -1;
+    }
+
+    service->active_video_quirks = target_quirks;
+
+    if (was_running && unicapture_start(&service->unicapture) != 0) {
+        ERR("Failed to restart unicapture after switching vtcapture quirks");
+        service_stop(service);
+        return -1;
+    }
+
+    return 0;
+}
 
 static char* service_rpc_host(const service_t* service)
 {
@@ -188,6 +277,15 @@ int service_init(service_t* service, settings_t* settings)
     service->unicapture.dump_frames = settings->dump_frames;
     service->unicapture.ui_fallback = settings->ui_fallback;
 
+    pthread_mutex_lock(&service->rpc_sync_lock);
+    if (service->has_desired_hdr && service->desired_hdr >= SDR) {
+        __atomic_store_n(&service->unicapture.picture_range, (uint8_t)(service->desired_hdr + 1), __ATOMIC_RELAXED);
+    }
+    if (service->has_desired_game_mode) {
+        __atomic_store_n(&service->unicapture.picture_game, (uint8_t)(service->desired_game_mode ? 1 : 0), __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&service->rpc_sync_lock);
+
     service_init_backends(service);
 
     return 0;
@@ -204,7 +302,6 @@ void service_init_backends(service_t* service)
     config.quirks = settings->quirks;
 
     const char* const ui_backends[] = { "libgm_backend.so", "libhalgal_backend.so", NULL };
-    const char* const video_backends[] = { "libvtcapture_backend.so", "libdile_vt_backend.so", NULL };
     char backend_name[FILENAME_MAX] = { 0 };
 
     if (!service->ui_backend_initialized) {
@@ -235,17 +332,35 @@ void service_init_backends(service_t* service)
         if (settings->no_video) {
             INFO("Video capture disabled");
         } else {
+            bool has_hdr = false;
+            int desired_hdr = SDR;
+            service_snapshot_hdr_state(service, &has_hdr, &desired_hdr);
+
             if (settings->video_backend == NULL || settings->video_backend[0] == '\0' || strcmp(settings->video_backend, "auto") == 0) {
                 INFO("Autodetecting video backend...");
-                if (unicapture_try_backends(&config, &service->video_backend, video_backends) == 0) {
+                int vt_quirks = effective_video_quirks(settings->quirks, true, settings->no_hdr, has_hdr, desired_hdr);
+                config.quirks = vt_quirks;
+                if (unicapture_init_backend(&config, &service->video_backend, "libvtcapture_backend.so") == 0) {
                     service->unicapture.video_capture = &service->video_backend;
                     service->video_backend_initialized = true;
+                    service->active_video_quirks = vt_quirks;
+                } else {
+                    config.quirks = settings->quirks;
+                    if (unicapture_init_backend(&config, &service->video_backend, "libdile_vt_backend.so") == 0) {
+                        service->unicapture.video_capture = &service->video_backend;
+                        service->video_backend_initialized = true;
+                        service->active_video_quirks = settings->quirks;
+                    }
                 }
             } else {
                 snprintf(backend_name, sizeof(backend_name), "%s_backend.so", settings->video_backend);
+                int video_quirks = effective_video_quirks(settings->quirks, is_vtcapture_backend_name(backend_name),
+                    settings->no_hdr, has_hdr, desired_hdr);
+                config.quirks = video_quirks;
                 if (unicapture_init_backend(&config, &service->video_backend, backend_name) == 0) {
                     service->unicapture.video_capture = &service->video_backend;
                     service->video_backend_initialized = true;
+                    service->active_video_quirks = video_quirks;
                 }
             }
         }
@@ -657,7 +772,10 @@ static bool videooutput_callback(LSHandle* sh __attribute__((unused)), LSMessage
 
     if (update_dynamic_range(service, range)) {
         INFO("videooutput_callback: hdrType: %s", hdr_type_str);
+        service_sync_video_quirks(service);
         service_sync_hyperhdr_state(service, false);
+    } else if (range != RANGE_UNKNOWN) {
+        service_sync_video_quirks(service);
     }
 
     jstring_free_buffer(hdr_type_buf);
@@ -823,6 +941,7 @@ static bool picture_callback(LSHandle* sh __attribute__((unused)), LSMessage* ms
         }
     }
 
+    service_sync_video_quirks(service);
     service_sync_hyperhdr_state(service, false);
     j_release(&parsed);
 

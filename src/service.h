@@ -17,6 +17,7 @@ typedef struct {
 
     bool ui_backend_initialized;
     bool video_backend_initialized;
+    int active_video_quirks;
 
     unicapture_state_t unicapture;
 
