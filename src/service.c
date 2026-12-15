@@ -519,6 +519,7 @@ bool service_method_status(LSHandle* sh, LSMessage* msg, void* data)
     jobject_set(jobj, j_cstr_to_buffer("connected"), jboolean_create(__atomic_load_n(&service->connected, __ATOMIC_ACQUIRE)));
     jobject_set(jobj, j_cstr_to_buffer("videoBackend"), service->video_backend.name ? jstring_create(service->video_backend.name) : jnull());
     jobject_set(jobj, j_cstr_to_buffer("videoRunning"), jboolean_create(__atomic_load_n(&service->unicapture.video_capture_running, __ATOMIC_ACQUIRE)));
+    jobject_set(jobj, j_cstr_to_buffer("activeVideoQuirks"), jnumber_create_i32(service->active_video_quirks));
     jobject_set(jobj, j_cstr_to_buffer("uiBackend"), service->ui_backend.name ? jstring_create(service->ui_backend.name) : jnull());
     jobject_set(jobj, j_cstr_to_buffer("uiRunning"), jboolean_create(__atomic_load_n(&service->unicapture.ui_capture_running, __ATOMIC_ACQUIRE)));
     pthread_mutex_lock(&service->unicapture.vsync_lock);

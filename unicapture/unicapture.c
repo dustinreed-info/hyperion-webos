@@ -82,25 +82,49 @@ static bool argb_has_nonzero_alpha(const frame_info_t* frame)
 
 // HAL_GAL memory is expensive to read on the C1. Read one complete
 // 64-byte burst at a time into ordinary RAM before libyuv revisits it for
-// luma, chroma and alpha. Keep the tail within the visible part of each row.
-static void cache_row(uint8_t* dst, const uint8_t* src, size_t bytes)
+// luma, chroma and alpha. Fuse non-zero alpha detection into the same pass
+// so cached overlays never need a second 921 KB scan.
+static bool cache_row(uint8_t* dst, const uint8_t* src, size_t bytes)
 {
+    uint64_t alpha_or = 0;
 #if defined(__arm__) && defined(__ARM_NEON)
     if ((((uintptr_t)src | (uintptr_t)dst) & 3) == 0) {
         // VLD1 and VLD4 split these mapped reads into smaller transactions.
         // VFP load-multiple needs word alignment and eight D registers.
+        uint32x4_t acc = vdupq_n_u32(0);
         while (bytes >= 64) {
             __asm__ volatile("vldmia %0!, {d0-d7}\n\t"
-                             "vstmia %1!, {d0-d7}"
-                : "+&r"(src), "+&r"(dst)
+                             "vstmia %1!, {d0-d7}\n\t"
+                             "vorr q0, q0, q1\n\t"
+                             "vorr q2, q2, q3\n\t"
+                             "vorr %q2, %q2, q0\n\t"
+                             "vorr %q2, %q2, q2"
+                : "+&r"(src), "+&r"(dst), "+w"(acc)
                 :
-                : "memory", "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7");
+                : "memory", "q0", "q1", "q2", "q3");
             bytes -= 64;
         }
+        uint32x2_t folded = vorr_u32(vget_low_u32(acc), vget_high_u32(acc));
+        alpha_or |= vget_lane_u64(vreinterpret_u64_u32(folded), 0);
     }
 #endif
-    if (bytes)
+    while (bytes >= 8) {
+        uint64_t pair;
+        memcpy(&pair, src, sizeof(pair));
+        memcpy(dst, &pair, sizeof(pair));
+        alpha_or |= pair;
+        src += 8;
+        dst += 8;
+        bytes -= 8;
+    }
+    if (bytes) {
         memcpy(dst, src, bytes);
+        for (size_t i = 3; i < bytes; i += 4) {
+            if (dst[i] != 0)
+                return true;
+        }
+    }
+    return (alpha_or & UINT64_C(0xFF000000FF000000)) != 0;
 }
 
 // With uncached UI surfaces the slowest reader determines the frame time.
@@ -111,7 +135,7 @@ typedef struct {
     pthread_t threads[MAX_ALPHA_HELPERS];
     pthread_mutex_t mutex;
     pthread_cond_t ready, idle;
-    bool unavailable, stop, found;
+    bool unavailable, stop, found, copy_alpha;
     unsigned started, active, next_row, limit;
     uint8_t* copy;
     const frame_info_t* frame;
@@ -130,9 +154,14 @@ static void check_rows(alpha_scanner_t* scanner, const frame_info_t* frame)
         band.planes[0].buffer = frame->planes[0].buffer + (size_t)first * frame->planes[0].stride;
         if (scanner->copy) {
             const size_t pitch = (size_t)frame->width * 4;
-            for (int y = 0; y < band.height; ++y)
-                cache_row(scanner->copy + (first + y) * pitch,
-                    band.planes[0].buffer + (size_t)y * band.planes[0].stride, pitch);
+            bool row_alpha = false;
+            for (int y = 0; y < band.height; ++y) {
+                if (cache_row(scanner->copy + (first + y) * pitch,
+                        band.planes[0].buffer + (size_t)y * band.planes[0].stride, pitch))
+                    row_alpha = true;
+            }
+            if (row_alpha)
+                __atomic_store_n(&scanner->copy_alpha, true, __ATOMIC_RELAXED);
         } else if (argb_has_nonzero_alpha(&band)) {
             __atomic_store_n(&scanner->found, true, __ATOMIC_RELAXED);
             break;
@@ -272,12 +301,17 @@ static bool cache_overlay(alpha_scanner_t* scanner, const frame_info_t* frame,
 
     // A second helper saves little time on a 360p burst copy. Reserve it
     // for larger surfaces. Small copies avoid the worker wakeup entirely.
+    __atomic_store_n(&scanner->copy_alpha, false, __ATOMIC_RELAXED);
     const size_t pixels = (size_t)frame->width * frame->height;
     if (pixels > 320 * 180 && frame->height >= 16 && start_scanner(scanner)) {
         share_rows(scanner, frame, *memory, pixels > 640 * 360 ? MAX_ALPHA_HELPERS : 1);
     } else {
-        for (int y = 0; y < frame->height; ++y)
-            cache_row(*memory + y * pitch, frame->planes[0].buffer + (size_t)y * frame->planes[0].stride, pitch);
+        bool has_alpha = false;
+        for (int y = 0; y < frame->height; ++y) {
+            if (cache_row(*memory + y * pitch, frame->planes[0].buffer + (size_t)y * frame->planes[0].stride, pitch))
+                has_alpha = true;
+        }
+        __atomic_store_n(&scanner->copy_alpha, has_alpha, __ATOMIC_RELAXED);
     }
     *view = *frame;
     view->planes[0].buffer = *memory;
@@ -641,7 +675,7 @@ void* unicapture_run(void* data)
         // Skip UI conversion and blending when the ARGB UI overlay is completely transparent over video.
         const bool check_alpha = video_frame.pixel_format != PIXFMT_INVALID && ui_frame.pixel_format == PIXFMT_ARGB;
         const bool skip_transparent_ui = check_alpha
-            && !(cached ? argb_has_nonzero_alpha(&view) : overlay_visible(&scanner, &view));
+            && !(cached ? __atomic_load_n(&scanner.copy_alpha, __ATOMIC_RELAXED) : overlay_visible(&scanner, &view));
 
         uint64_t alpha_checked = getticks_us();
         // Convert frame to suitable video formats

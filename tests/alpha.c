@@ -47,10 +47,21 @@ static void test_cache(void)
         assert(!scanner.active && !scanner.frame && !scanner.copy);
         assert(frame.planes[0].buffer == pixels && frame.planes[0].stride == pitch);
         assert(view.planes[0].buffer == cache && view.planes[0].stride == width * 4);
+        assert(scanner.copy_alpha == argb_has_nonzero_alpha(&view));
         for (int y = 0; y < height; ++y)
             assert(!memcmp(cache + y * width * 4, pixels + y * pitch, width * 4));
         memset(pixels, 0, pitch * height);
+        // Non-zero RGB with zero alpha must report transparent from fused copy_alpha.
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+                pixels[y * pitch + x * 4] = 0x55;
+        assert(cache_overlay(&scanner, &frame, &view, &cache, &capacity));
+        assert(!scanner.copy_alpha);
         assert(!overlay_visible(&scanner, &frame));
+        // A single alpha=1 pixel in the final column of the final row must be detected.
+        pixels[(height - 1) * pitch + (width - 1) * 4 + 3] = 1;
+        assert(cache_overlay(&scanner, &frame, &view, &cache, &capacity));
+        assert(scanner.copy_alpha);
         frame.planes[0].stride = 4 * width - 1;
         assert(!cache_overlay(&scanner, &frame, &view, &cache, &capacity));
         free(data);
