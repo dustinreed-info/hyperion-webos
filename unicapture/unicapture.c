@@ -1,6 +1,7 @@
 #include "unicapture.h"
 #include "converter.h"
 #include "log.h"
+#include "rate_check.h"
 #include "utils.h"
 #include <dlfcn.h>
 #include <libyuv.h>
@@ -423,16 +424,29 @@ void* unicapture_vsync_handler(void* data)
 {
     unicapture_state_t* this = (unicapture_state_t*)data;
 
+    rate_check_t rate = { 0 };
+
     INFO("vsync thread starting...");
 
     uint64_t next_tick_us = 0;
 
     while (__atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) {
-        bool restart = false;
+        bool restart = false, rate_restart = false;
         if (this->vsync && __atomic_load_n(&this->video_capture_running, __ATOMIC_ACQUIRE)
             && this->video_capture->wait) {
             next_tick_us = 0;
-            restart = this->video_capture->wait(this->video_capture->state) == -99;
+            const int ret = this->video_capture->wait(this->video_capture->state);
+            restart = ret == -99;
+            if (ret == 0 && this->video_capture->name != NULL
+                && strstr(this->video_capture->name, "libvtcapture") != NULL) {
+                // Only vtcapture is known to keep its frame divider (see rate_check.h).
+                double source_fps;
+                __atomic_load(&this->source_fps, &source_fps, __ATOMIC_RELAXED);
+                if (rate_check_frame(&rate, getticks_us(), source_fps, this->fps)) {
+                    INFO("Video capture rate does not fit a %.2f fps source, restarting it.", source_fps);
+                    restart = rate_restart = true;
+                }
+            }
         } else {
             uint64_t period_us = 1000000ULL / (uint64_t)(this->fps == 0 ? 30 : this->fps);
             uint64_t now_us = getticks_us();
@@ -448,6 +462,7 @@ void* unicapture_vsync_handler(void* data)
         pthread_mutex_lock(&this->vsync_lock);
         this->vsync_pending = true;
         this->restart_pending = restart;
+        if (rate_restart) this->video_capture_rate_restart = getticks_us();
         pthread_cond_broadcast(&this->vsync_cond);
         // The capture owner releases its borrowed frame before restarting.
         while (this->restart_pending && __atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) {
@@ -595,6 +610,7 @@ void* unicapture_run(void* data)
         }
         this->vsync_pending = false;
         bool restart = this->restart_pending;
+        const uint64_t rate_restart = this->video_capture_rate_restart;
         pthread_mutex_unlock(&this->vsync_lock);
         if (!__atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) break;
         if (restart) {
@@ -667,6 +683,10 @@ void* unicapture_run(void* data)
         }
 
         uint64_t frame_acquired = getticks_us();
+        // Keep the last picture while capture restarts for its frame rate: without
+        // the video, the lights would go dark for a moment.
+        const bool hold = video_frame.pixel_format == PIXFMT_INVALID && rate_restart != 0
+            && frame_acquired - rate_restart < 500000;
         pixel_format_t target_format = this->target_format;
         pixel_format_t blend_format = (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB) ? PIXFMT_ARGB : PIXFMT_YUV420_SEMI_PLANAR;
 
@@ -837,11 +857,11 @@ void* unicapture_run(void* data)
             this->metrics.peak_age_ms = this->metrics.peak_ms ? (uint32_t)((frame_processed - peak_at) / 1000) : 0;
             last_sample = frame_processed;
         }
-        if (got_frame && this->callback != NULL && (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB)) {
+        if (got_frame && !hold && this->callback != NULL && (target_format == PIXFMT_RGB || target_format == PIXFMT_ARGB)) {
             record_send(this, this->callback(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer));
         }
 
-        if (got_frame && this->callback_nv12 != NULL && target_format == PIXFMT_YUV420_SEMI_PLANAR) {
+        if (got_frame && !hold && this->callback_nv12 != NULL && target_format == PIXFMT_YUV420_SEMI_PLANAR) {
             record_send(this, this->callback_nv12(this->callback_data, final_frame.width, final_frame.height, final_frame.planes[0].buffer,
                 final_frame.planes[1].buffer, final_frame.planes[0].stride, final_frame.planes[1].stride));
         }

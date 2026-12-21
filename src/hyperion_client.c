@@ -102,6 +102,7 @@ static int _read_exact(int fd, uint8_t* dst, size_t len)
             return -1;
         }
         if (n == 0) {
+            WARN("Connection closed by server");
             return -1;
         }
         offset += (size_t)n;

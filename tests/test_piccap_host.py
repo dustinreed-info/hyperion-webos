@@ -210,7 +210,7 @@ int main(void){
 }
 """)
         subprocess.run(["gcc", "-O1", "-fsanitize=address,undefined", "-Isrc", "-Iunicapture", "-pthread",
-                        str(lifecycle), "src/utils.c", "-ldl", "-o", tmp + "/check"], cwd=ROOT, check=True)
+                        str(lifecycle), "src/utils.c", "unicapture/rate_check.c", "-ldl", "-o", tmp + "/check"], cwd=ROOT, check=True)
         subprocess.run([tmp + "/check"], check=True, timeout=10)
 
     rpc_src = (ROOT / "src/json_rpc_client.c").read_text()

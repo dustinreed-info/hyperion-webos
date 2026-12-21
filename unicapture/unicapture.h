@@ -114,6 +114,8 @@ typedef struct _unicapture_state {
 
     bool ui_capture_running;
     bool video_capture_running;
+    uint64_t video_capture_rate_restart; // when it was last restarted for its frame rate, us
+    double source_fps; // of the video playing, 0 when not known; set from any thread
 
     bool restart_pending;
     bool vsync_pending;
