@@ -376,6 +376,7 @@ int capture_wait(void* state)
 
                 return -99; // Restart video capture
             }
+            usleep(100000); // like other errors, don't ask again at full speed
             return -1;
         } else if (ret == 12) {
             ERR("vtCapture_currentCaptureBuffInfo() failed: %d", ret);

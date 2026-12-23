@@ -15,6 +15,10 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define HYPERHDR_SYNC_RETRY_US (10 * G_USEC_PER_SEC)
+#define VIDEO_RETRY_SECONDS 10
+#define VIDEO_RETRY_LIMIT 6
+
 // This is a deprecated symbol present in meta-lg-webos-ndk but missing in
 // latest buildroot NDK. It is required for proper public service registration
 // before webOS 3.5.
@@ -210,10 +214,16 @@ void* connection_loop(void* data)
             INFO("hyperion-client connected!");
             __atomic_store_n(&service->connected, true, __ATOMIC_RELEASE);
             service_sync_hyperhdr_state(service, true);
+            gint64 synced_at = g_get_monotonic_time();
             while (__atomic_load_n(&service->connection_loop_running, __ATOMIC_ACQUIRE)) {
                 if (hyperion_read() < 0) {
                     ERR("Error! Connection timeout.");
                     break;
+                }
+                // Sends only what did not arrive, for example because the web port opened later than this one.
+                if (g_get_monotonic_time() - synced_at > HYPERHDR_SYNC_RETRY_US) {
+                    service_sync_hyperhdr_state(service, false);
+                    synced_at = g_get_monotonic_time();
                 }
             }
             __atomic_store_n(&service->connected, false, __ATOMIC_RELEASE);
@@ -346,12 +356,16 @@ void service_init_backends(service_t* service)
                 if (unicapture_init_backend(&config, &service->video_backend, "libvtcapture_backend.so") == 0) {
                     service->unicapture.video_capture = &service->video_backend;
                     service->video_backend_initialized = true;
+                    service->video_worked = true;
+                    service->video_retries = 0;
                     service->active_video_quirks = vt_quirks;
                 } else {
                     config.quirks = settings->quirks;
                     if (unicapture_init_backend(&config, &service->video_backend, "libdile_vt_backend.so") == 0) {
                         service->unicapture.video_capture = &service->video_backend;
                         service->video_backend_initialized = true;
+                        service->video_worked = true;
+                        service->video_retries = 0;
                         service->active_video_quirks = settings->quirks;
                     }
                 }
@@ -363,6 +377,8 @@ void service_init_backends(service_t* service)
                 if (unicapture_init_backend(&config, &service->video_backend, backend_name) == 0) {
                     service->unicapture.video_capture = &service->video_backend;
                     service->video_backend_initialized = true;
+                    service->video_worked = true;
+                    service->video_retries = 0;
                     service->active_video_quirks = video_quirks;
                 }
             }
@@ -401,6 +417,7 @@ int service_start(service_t* service)
         return 1;
     }
 
+    service->power_paused = false; // also after a manual start in standby, so the next standby pauses again
     service_init_backends(service);
 
     service->running = true;
@@ -436,6 +453,20 @@ int service_stop(service_t* service)
     service_destroy_backends(service);
 
     return 0;
+}
+
+// The video driver may not be ready right after standby or a change of the picture mode. Runs in the main loop like the Luna callbacks.
+static gboolean service_retry_video(gpointer data)
+{
+    service_t* service = (service_t*)data;
+    if (service->running && !service->video_backend_initialized && service->video_worked
+        && !service->settings->no_video && service->video_retries < VIDEO_RETRY_LIMIT) {
+        service->video_retries++;
+        INFO("Video capture is missing, trying again (%d of %d)", service->video_retries, VIDEO_RETRY_LIMIT);
+        service_stop(service);
+        service_start(service);
+    }
+    return G_SOURCE_CONTINUE;
 }
 
 bool service_method_start(LSHandle* sh, LSMessage* msg, void* data)
@@ -992,6 +1023,8 @@ int service_register(service_t* service, GMainLoop* loop)
     }
 
     if (registered) {
+        g_timeout_add_seconds(VIDEO_RETRY_SECONDS, service_retry_video, service);
+
         LSRegisterCategory(handle, "/", methods, NULL, NULL, &lserror);
         LSCategorySetData(handle, "/", service, &lserror);
 

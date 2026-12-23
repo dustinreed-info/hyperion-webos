@@ -319,6 +319,12 @@ int _write_message(const void* buffer, size_t size)
         }
     }
 
+    // The server would read the next message as the rest of this one. Reconnecting is the only way to get in step again.
+    if (ret != 0 && (iov_idx > 0 || iov[0].iov_len != sizeof(header))) {
+        WARN("Message was sent only partly, closing the connection.");
+        shutdown(fd, SHUT_RDWR);
+    }
+
     pthread_mutex_unlock(&_tx_lock);
     return ret;
 }

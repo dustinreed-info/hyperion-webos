@@ -63,8 +63,21 @@ int main(void)
     assert(!hyperionnet_Image_capture_skipped(image));
     close(pair[1]);
     assert(hyperion_set_image(&capture, data, 2, 2) < 0);
+
+    // A message that times out halfway must end the connection, or the next one would be read as its rest.
+    static uint8_t big[1 << 22];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    struct timeval timeout = {0, 50000};
+    assert(!setsockopt(pair[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
+    sockfd = pair[0];
+    assert(_write_message(big, sizeof(big)) < 0);
+    ssize_t got;
+    size_t total = 0;
+    while ((got = recv(pair[1], big, sizeof(big), MSG_DONTWAIT)) > 0) total += (size_t)got;
+    assert(got == 0 && total > 0 && total < sizeof(big));
+    close(pair[1]);
     hyperion_cleanup();
-    puts("PASS disconnected, registering, RGB sample, unsampled NV12 and failed write");
+    puts("PASS disconnected, registering, RGB sample, unsampled NV12, failed write and half sent message");
 }
 C
 gcc -O1 -g -pthread -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc -Iunicapture \

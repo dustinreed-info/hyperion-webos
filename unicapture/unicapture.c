@@ -14,6 +14,8 @@
 #include <string.h>
 #include <unistd.h>
 
+#define VIDEO_FAILURE_RESTART_US 2000000ULL
+
 #define DLSYM_ERROR_CHECK()                         \
     if ((error = dlerror()) != NULL) {              \
         ERR("Error! dlsym failed, msg: %s", error); \
@@ -429,6 +431,7 @@ void* unicapture_vsync_handler(void* data)
     INFO("vsync thread starting...");
 
     uint64_t next_tick_us = 0;
+    uint64_t failing_since = 0;
 
     while (__atomic_load_n(&this->running, __ATOMIC_ACQUIRE)) {
         bool restart = false, rate_restart = false;
@@ -437,6 +440,16 @@ void* unicapture_vsync_handler(void* data)
             next_tick_us = 0;
             const int ret = this->video_capture->wait(this->video_capture->state);
             restart = ret == -99;
+            if (ret == 0 || restart) {
+                failing_since = 0;
+            } else if (failing_since == 0) {
+                failing_since = getticks_us();
+            } else if (getticks_us() - failing_since > VIDEO_FAILURE_RESTART_US) {
+                // Without this the capture would count as running and never deliver a picture again.
+                INFO("Video capture keeps failing with %d, restarting it.", ret);
+                restart = true;
+                failing_since = 0;
+            }
             if (ret == 0 && this->video_capture->name != NULL
                 && strstr(this->video_capture->name, "libvtcapture") != NULL) {
                 // Only vtcapture is known to keep its frame divider (see rate_check.h).
@@ -448,6 +461,7 @@ void* unicapture_vsync_handler(void* data)
                 }
             }
         } else {
+            failing_since = 0;
             uint64_t period_us = 1000000ULL / (uint64_t)(this->fps == 0 ? 30 : this->fps);
             uint64_t now_us = getticks_us();
             if (next_tick_us == 0 || now_us > next_tick_us + period_us * 2ULL) {
